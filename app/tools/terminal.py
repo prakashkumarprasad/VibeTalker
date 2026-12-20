@@ -1,24 +1,25 @@
-
 import subprocess
-import sys
 from pathlib import Path
+
 from langchain.tools import tool
 
 from ..config import WORKSPACE_ROOT
+from ..guardrails.path_validator import resolve_workspace_path
+from ..guardrails.command_validator import (
+    build_allowed_command,
+    validate_timeout,
+    validate_input_text
+)
 
 
 def resolve_file(file_path: str):
-    """Resolve a Python file inside the workspace."""
-
-    path = (WORKSPACE_ROOT / file_path).resolve()
-
-    try:
-        path.relative_to(WORKSPACE_ROOT)
-    except ValueError:
-        raise ValueError("File is outside the workspace.")
+    path = resolve_workspace_path(
+        file_path,
+        must_exist=True
+    )
 
     if not path.is_file():
-        raise FileNotFoundError("Python file does not exist.")
+        raise ValueError("Expected a file.")
 
     if path.suffix.lower() != ".py":
         raise ValueError("Only Python files can be executed.")
@@ -30,15 +31,18 @@ def resolve_file(file_path: str):
 def check_python_syntax(file_path: str):
     """
     Checks a Python file for syntax errors without executing it.
-
-    Use this after creating or modifying a Python file.
     """
 
     try:
         path = resolve_file(file_path)
 
+        command = build_allowed_command(
+            "python_syntax",
+            path
+        )
+
         result = subprocess.run(
-            [sys.executable, "-m", "py_compile", str(path)],
+            command,
             cwd=WORKSPACE_ROOT,
             capture_output=True,
             text=True,
@@ -64,23 +68,27 @@ def run_python_file(
     """
     Executes a Python file inside the workspace.
 
-    Use this when the user requests execution or when testing is
-    necessary and safe.
-
     For interactive programs, provide input_text.
-    Example input_text: "2 + 3\\nexit\\n"
-
-    Do not use bash, shell commands, heredocs or Python -c.
+    Do not use shell commands or Python -c.
     """
 
     try:
         path = resolve_file(file_path)
 
-        if not 1 <= timeout_seconds <= 60:
-            return "Error: Timeout must be between 1 and 60 seconds."
+        timeout_seconds = validate_timeout(
+            timeout_seconds,
+            maximum=60
+        )
+
+        input_text = validate_input_text(input_text)
+
+        command = build_allowed_command(
+            "run_python",
+            path
+        )
 
         result = subprocess.run(
-            [sys.executable, str(path)],
+            command,
             cwd=path.parent,
             input=input_text,
             capture_output=True,
@@ -101,6 +109,9 @@ def run_python_file(
 
     except subprocess.TimeoutExpired:
         return "Error: Program execution timed out."
+
+    except ValueError as e:
+        return f"Execution blocked: {str(e)}"
 
     except Exception as e:
         return f"Execution failed: {str(e)}"

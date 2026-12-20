@@ -4,6 +4,8 @@ import speech_recognition as sr
 from langgraph.checkpoint.mongodb import MongoDBSaver
 from .graph import create_chat_graph
 from .config import MONGODB_URI
+import json
+from langgraph.types import Command
 
 
 r = sr.Recognizer()
@@ -11,7 +13,7 @@ m = sr.Microphone()
 
 config = {
     "configurable": {
-        "thread_id": "phase2-calculator-03"
+        "thread_id": "phase3-approval-test-01"
     }
 }
 
@@ -73,19 +75,93 @@ def main():
         # Initial user message is already present.
         last_message_count = 1
 
-        for event in graph.stream(
-            {"messages": [{"role": "user", "content": value}]},
-            config,
-            stream_mode="values"
-        ):
+            # Record existing conversation length.
+        snapshot = graph.get_state(config)
 
-            messages = event.get("messages", [])
+        previous_messages = (
+            snapshot.values.get("messages", [])
+            if snapshot and snapshot.values
+            else []
+        )
 
-            # Display only newly added messages.
-            for message in messages[last_message_count:]:
-                message.pretty_print()
+        message_count = len(previous_messages)
 
-            last_message_count = len(messages)
+        print("\n[VibeTalker] Starting agent workflow...\n")
+
+        result = invoke_with_approval(
+            graph,
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": value
+                    }
+                ]
+            },
+            config
+        )
+
+        # Display only messages generated during this request.
+        new_messages = result.get("messages", [])[message_count:]
+
+        for message in new_messages:
+            message.pretty_print()
+
+def invoke_with_approval(graph, inputs, config):
+
+    # Start or continue the graph.
+    result = graph.invoke(
+        inputs,
+        config=config
+    )
+
+    # Continue handling approval requests until the graph finishes.
+    while result.get("__interrupt__"):
+
+        interrupts = result["__interrupt__"]
+
+        for interrupt_event in interrupts:
+
+            payload = getattr(
+                interrupt_event,
+                "value",
+                interrupt_event
+            )
+
+            print("\n" + "=" * 55)
+            print("VIBETALKER - HUMAN APPROVAL REQUIRED")
+            print("=" * 55)
+
+            print(
+                json.dumps(
+                    payload,
+                    indent=2,
+                    ensure_ascii=False,
+                    default=str
+                )
+            )
+
+        choice = input(
+            "\nApprove all these operations? (y/N): "
+        ).strip().lower()
+
+        decision = (
+            "approve"
+            if choice in {"y", "yes"}
+            else "reject"
+        )
+
+        print(f"\nDecision: {decision.upper()}")
+
+        # Resume the same paused graph execution.
+        result = graph.invoke(
+            Command(
+                resume={"decision": decision}
+            ),
+            config=config
+        )
+
+    return result
 
 
 if __name__ == "__main__":

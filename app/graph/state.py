@@ -15,3 +15,5 @@ class State(TypedDict, total=False):
 
     task_complete: bool
     final_review: str
+
+    approval_status: str

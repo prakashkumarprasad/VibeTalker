@@ -1,7 +1,10 @@
 
 import json
 
-from langchain_core.messages import SystemMessage
+from ..guardrails.prompt_injection import (
+    untrusted_context_message,
+    mark_tool_messages_untrusted,
+)
 
 from ..llm import llm
 from ..tools import TOOLS
@@ -21,11 +24,9 @@ def coder_node(state):
 
     if plan:
         messages.append(
-            SystemMessage(
-                content=(
-                    "Follow this execution plan:\n"
-                    + json.dumps(plan, indent=2)
-                )
+            untrusted_context_message(
+                source="planner_execution_plan",
+                content=plan,
             )
         )
 
@@ -33,15 +34,15 @@ def coder_node(state):
 
     if feedback:
         messages.append(
-            SystemMessage(
-                content=(
-                    "The Reviewer found incomplete work. "
-                    "Fix the following issues:\n" + feedback
-                )
+            untrusted_context_message(
+                source="reviewer_feedback",
+                content=feedback,
             )
         )
 
-    messages.extend(state["messages"])
+    messages.extend(
+    mark_tool_messages_untrusted(state["messages"])
+)
 
     response = coder_llm.invoke(messages)
 

@@ -3,6 +3,7 @@ from langchain_core.messages import SystemMessage
 
 from ..llm import llm
 from ..schemas.plan import TaskPlan
+from langchain_core.messages import HumanMessage, SystemMessage
 
 
 
@@ -167,31 +168,51 @@ planner_llm = llm.with_structured_output(
 )
 
 
+
 def planner_node(state):
 
     print("\n[VibeTalker] Planner analyzing request...", flush=True)
 
-    messages = [
-        SystemMessage(content=PLANNER_PROMPT)
-    ]
+    # Get the latest user message only.
+    user_message = next(
+        (
+            message
+            for message in reversed(state["messages"])
+            if isinstance(message, HumanMessage)
+        ),
+        None
+    )
 
-    messages.extend(state["messages"][-8:])
+    if user_message is None:
+        raise ValueError("No user message found for planning.")
+
+    messages = [
+        SystemMessage(content=PLANNER_PROMPT),
+        user_message
+    ]
 
     plan = planner_llm.invoke(messages)
 
     print("\n[VibeTalker] Execution Plan:", flush=True)
 
     for index, step in enumerate(plan.steps, start=1):
-        print(f"{index}. {step.description} [{step.tool}]")
+        print(
+            f"{index}. {step.description} [{step.tool}]",
+            flush=True
+        )
 
     if not plan.steps:
-        print("No tools required.")
+        print("No tools required.", flush=True)
+
+    # Record where the current user task starts.
+    task_start_index = len(state["messages"]) - 1
 
     return {
         "task_plan": plan.model_dump(),
-        "task_start_index": max(0, len(state["messages"]) - 1),
+        "task_start_index": task_start_index,
         "review_feedback": "",
         "review_count": 0,
         "task_complete": False,
         "final_review": ""
     }
+

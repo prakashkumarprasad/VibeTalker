@@ -11,7 +11,7 @@ m = sr.Microphone()
 
 config = {
     "configurable": {
-        "thread_id": "phase2-calculator-02"
+        "thread_id": "phase2-calculator-03"
     }
 }
 

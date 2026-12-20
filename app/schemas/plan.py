@@ -16,7 +16,7 @@ class PlanStep(BaseModel):
         "search_code",
         "write_file",
         "apply_patch",
-        "check_python_syntax",
+        "check_python_syntax",  
         "run_python_file",
         "run_pytest",
         "none"
@@ -43,6 +43,14 @@ class TaskPlan(BaseModel):
 
     requires_tools: bool = Field(
         description="Whether tools are necessary."
+    )
+    
+    acceptance_criteria: list[str] = Field(
+        description=(
+            "Every explicit requirement from the user's request. "
+            "Include each requested feature, operation, error case "
+            "and testing requirement separately. Never omit any."
+        )
     )
 
     steps: list[PlanStep] = Field(

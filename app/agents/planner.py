@@ -157,6 +157,36 @@ and WHICH tool is appropriate for each step.
 The Executor is responsible for performing the actions.
 
 Return a structured plan using the provided TaskPlan schema.
+
+==================== REQUIREMENT EXTRACTION ====================
+
+Before creating the execution plan, identify EVERY explicit
+requirement in the user's request.
+
+- Store every requirement in acceptance_criteria.
+- Never omit a requested feature or functionality.
+- Convert each requested operation into a separate criterion.
+- Include explicitly requested error handling and edge cases.
+- If the user requests unit tests, include testing for every
+  requested feature and error case.
+- Ensure the execution steps collectively satisfy every
+  acceptance criterion.
+- Do not replace requested functionality with optional features.
+
+Example:
+
+User request:
+"Create a calculator and test addition, subtraction,
+multiplication, division and division by zero."
+
+Acceptance criteria:
+1. Calculator supports addition.
+2. Calculator supports subtraction.
+3. Calculator supports multiplication.
+4. Calculator supports division.
+5. Division by zero raises an appropriate error.
+6. Unit tests cover all five requirements.
+7. All automated tests pass.
 """
 
 

@@ -87,6 +87,19 @@ If the task is incomplete, provide actionable feedback
 that the Executor can follow.
 
 Return your assessment using the ReviewResult schema.
+
+ACCEPTANCE CRITERIA VERIFICATION:
+
+- Read every acceptance criterion from the execution plan.
+- Verify each criterion independently.
+- Do not approve a task simply because all planned tools executed.
+- Check whether the Planner omitted any obvious requirement
+  from the original user request.
+- Verify that every explicitly requested functionality
+  has corresponding implementation evidence.
+- Verify that every requested test case has actual test evidence.
+- If even one important requirement is missing, reject the task.
+- Clearly identify which acceptance criteria passed and failed.
 """
 
 

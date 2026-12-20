@@ -1,0 +1,347 @@
+
+from pydantic import BaseModel, Field, ConfigDict
+
+from langchain_core.messages import (
+    SystemMessage,
+    ToolMessage,
+    AIMessage
+)
+
+from ..llm import llm
+
+
+MAX_REVIEW_ATTEMPTS = 2
+
+
+# -------------------- REVIEW SCHEMA --------------------
+
+class ReviewResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    approved: bool = Field(
+        description="Whether the user's task has been successfully completed."
+    )
+
+    feedback: str = Field(
+        description="Verified results or specific remaining issues."
+    )
+
+
+# -------------------- REVIEWER PROMPT --------------------
+
+REVIEWER_PROMPT = """
+You are VibeTalker's independent Code Reviewer.
+
+Your responsibility is to evaluate whether the coding agent
+has successfully completed the user's original request.
+
+You are a reviewer, not an executor.
+You must not execute tools or modify files.
+
+==================== REVIEW RULES ====================
+
+1. Compare the original user request with the execution plan.
+
+2. Examine actual ToolMessage results.
+
+3. Never trust claims of success without supporting tool results.
+
+4. Verify that requested files were created or modified successfully.
+
+5. Verify that required syntax checks and automated tests passed.
+
+6. Do not approve tasks with unresolved tool errors.
+
+7. If the task is incomplete, provide specific corrective feedback.
+
+8. Never invent test results or successful operations.
+
+9. Approve only when sufficient evidence supports completion.
+
+==================== TEST VERIFICATION ====================
+
+- Compare planned validation steps with actual tool executions.
+- Verify that every required validation tool was executed.
+- Do not assume untested functionality works.
+- Do not approve when planned tests were skipped.
+- Report exactly which test results are available.
+- Do not claim multiplication, division or other operations
+  work unless their execution results support those claims.
+- If test coverage is incomplete, request the missing tests.
+- Distinguish syntax validation from functional testing.
+- A successful syntax check alone does not prove functionality.
+
+==================== CODE QUALITY ====================
+
+- Check whether the implementation addresses the requested task.
+- Check whether the implementation appears consistent with the plan.
+- Identify obvious implementation problems.
+- Do not require unnecessary modifications.
+- Do not reject a task because of optional improvements.
+
+==================== IMPORTANT ====================
+
+Approve only when the available evidence supports completion.
+
+If the task is incomplete, provide actionable feedback
+that the Executor can follow.
+
+Return your assessment using the ReviewResult schema.
+"""
+
+
+# Structured reviewer output
+reviewer_llm = llm.with_structured_output(
+    ReviewResult,
+    method="json_schema",
+    strict=True
+)
+
+
+# -------------------- DETERMINISTIC VALIDATION --------------------
+
+def validate_execution(state):
+
+    plan = state.get("task_plan") or {}
+
+    start_index = state.get("task_start_index", 0)
+
+    task_messages = state["messages"][start_index:]
+
+    tool_messages = [
+        message
+        for message in task_messages
+        if isinstance(message, ToolMessage)
+    ]
+
+    if not tool_messages:
+        return ["No tool execution evidence found."]
+
+    executed_tools = {
+        message.name
+        for message in tool_messages
+        if message.name
+    }
+
+    planned_tools = {
+        step["tool"]
+        for step in plan.get("steps", [])
+        if step.get("tool") not in (None, "none")
+    }
+
+    issues = []
+
+    # Check whether planned validation steps were executed.
+    validation_tools = {
+        "check_python_syntax",
+        "run_python_file",
+        "run_pytest"
+    }
+
+    required_validation_tools = planned_tools & validation_tools
+
+    missing_validation = (
+        required_validation_tools - executed_tools
+    )
+
+    if missing_validation:
+        issues.append(
+            "Required validation steps were not executed: "
+            + ", ".join(sorted(missing_validation))
+        )
+
+    # Inspect actual tool results.
+    for message in tool_messages:
+
+        name = message.name
+        content = str(message.content).strip()
+
+        # Verify file creation.
+        if name == "write_file":
+
+            if "File successfully created:" not in content:
+                issues.append(
+                    "File creation was not confirmed."
+                )
+
+        # Verify file modification.
+        elif name == "apply_patch":
+
+            if "File successfully modified:" not in content:
+                issues.append(
+                    "File modification was not confirmed."
+                )
+
+        # Verify Python syntax.
+        elif name == "check_python_syntax":
+
+            if "Syntax check passed:" not in content:
+                issues.append(
+                    "Python syntax validation failed or was not confirmed."
+                )
+
+        # Verify pytest results.
+        elif name == "run_pytest":
+
+            if "PYTEST_RESULT: PASSED" not in content:
+                issues.append(
+                    "Automated tests did not pass."
+                )
+
+        # Verify Python execution.
+        elif name == "run_python_file":
+
+            if "Exit code: 0" not in content:
+                issues.append(
+                    "Python program execution failed."
+                )
+
+        # Check for errors in other tools.
+        elif name in {
+            "list_files",
+            "read_file",
+            "search_code"
+        }:
+
+            failure_markers = (
+                "Error:",
+                "Access denied:",
+                "Blocked:",
+            )
+
+            if content.startswith(failure_markers):
+                issues.append(
+                    f"{name} failed: {content[:500]}"
+                )
+
+    return list(dict.fromkeys(issues))
+
+
+# -------------------- REVIEWER NODE --------------------
+
+def reviewer_node(state):
+
+    print(
+        "\n[VibeTalker] Reviewer checking task...",
+        flush=True
+    )
+
+    plan = state.get("task_plan") or {}
+
+    # General questions don't require code review.
+    if not plan.get("requires_tools", False):
+
+        result = ReviewResult(
+            approved=True,
+            feedback="No tools were required for this task."
+        )
+
+    else:
+
+        start_index = state.get("task_start_index", 0)
+
+        task_messages = state["messages"][start_index:]
+
+        # STEP 1: Deterministic validation.
+        issues = validate_execution(state)
+
+        if issues:
+
+            result = ReviewResult(
+                approved=False,
+                feedback="\n".join(issues)
+            )
+
+            print(
+                "\n[VibeTalker] Deterministic validation failed:",
+                flush=True
+            )
+
+            for issue in issues:
+                print(f"- {issue}", flush=True)
+
+        else:
+
+            # STEP 2: Collect actual tool results.
+            tool_results = [
+                message
+                for message in task_messages
+                if isinstance(message, ToolMessage)
+            ]
+
+            if not tool_results:
+
+                result = ReviewResult(
+                    approved=False,
+                    feedback="No actual tool execution results found."
+                )
+
+            else:
+
+                messages = [
+                    SystemMessage(content=REVIEWER_PROMPT),
+                    SystemMessage(
+                        content=f"Execution plan:\n{plan}"
+                    )
+                ]
+
+                # Provide only the current task's conversation.
+                messages.extend(task_messages[-30:])
+
+                # STEP 3: LLM-based semantic review.
+                try:
+
+                    print(
+                        "[VibeTalker] Running semantic review...",
+                        flush=True
+                    )
+
+                    result = reviewer_llm.invoke(messages)
+
+                except Exception as e:
+
+                    result = ReviewResult(
+                        approved=False,
+                        feedback=(
+                            f"Reviewer could not complete validation: {str(e)}"
+                        )
+                    )
+
+    # STEP 4: Update review attempts.
+    review_count = state.get("review_count", 0) + 1
+
+    print("\n[VibeTalker] Review Result:", flush=True)
+    print("Approved:", result.approved, flush=True)
+    print("Feedback:", result.feedback, flush=True)
+
+    update = {
+        "review_count": review_count,
+        "task_complete": result.approved,
+        "review_feedback": (
+            "" if result.approved else result.feedback
+        ),
+        "final_review": result.feedback
+    }
+
+    # STEP 5: Stop after the maximum attempts.
+    if (
+        not result.approved
+        and review_count >= MAX_REVIEW_ATTEMPTS
+    ):
+
+        print(
+            "\n[VibeTalker] Maximum review attempts reached.",
+            flush=True
+        )
+
+        update["messages"] = [
+            AIMessage(
+                content=(
+                    "I couldn't fully complete or verify the task "
+                    "after the maximum review attempts.\n\n"
+                    + result.feedback
+                )
+            )
+        ]
+
+    return update

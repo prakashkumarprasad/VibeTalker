@@ -1,3 +1,4 @@
+
 import speech_recognition as sr
 
 from langgraph.checkpoint.mongodb import MongoDBSaver
@@ -10,9 +11,48 @@ m = sr.Microphone()
 
 config = {
     "configurable": {
-        "thread_id": "1"
+        "thread_id": "phase2-calculator-02"
     }
 }
+
+
+def get_voice_input():
+
+    try:
+        with m as source:
+
+            r.adjust_for_ambient_noise(source, duration=1)
+            r.pause_threshold = 2
+
+            print("\nSay something!")
+
+            audio = r.listen(
+                source,
+                timeout=5,
+                phrase_time_limit=20
+            )
+
+        print("Recognizing speech...")
+
+        value = r.recognize_google(
+            audio,
+            language="en-IN"
+        )
+
+        print("You said:", value)
+
+        return value
+
+    except sr.WaitTimeoutError:
+        print("No speech detected.")
+
+    except sr.UnknownValueError:
+        print("Sorry, I couldn't understand you.")
+
+    except sr.RequestError as e:
+        print(f"Speech recognition error: {e}")
+
+    return None
 
 
 def main():
@@ -23,49 +63,15 @@ def main():
             checkpointer=checkpointer
         )
 
-        with m as source:
+        value = get_voice_input()
 
-            r.adjust_for_ambient_noise(source, duration=1)
-            r.pause_threshold = 2
-
-            print("Say something!")
-
-            audio = r.listen(
-                source,
-                timeout=5,
-                phrase_time_limit=20
-            )
-
-        print("Recognizing speech...")
-
-        try:
-            with m as source:
-                r.adjust_for_ambient_noise(source, duration=1)
-                r.pause_threshold = 2
-
-                print("Say something!")
-
-                audio = r.listen(
-                    source,
-                    timeout=5,
-                    phrase_time_limit=20
-                )
-
-            value = r.recognize_google(audio, language="en-IN")
-
-        except sr.WaitTimeoutError:
-            print("No speech detected.")
+        if not value:
             return
 
-        except sr.UnknownValueError:
-            print("Sorry, I couldn't understand you.")
-            return
+        print("\n[VibeTalker] Starting agent workflow...\n")
 
-        except sr.RequestError as e:
-            print(f"Speech recognition error: {e}")
-            return
-
-        print("You said:", value)
+        # Initial user message is already present.
+        last_message_count = 1
 
         for event in graph.stream(
             {"messages": [{"role": "user", "content": value}]},
@@ -73,12 +79,13 @@ def main():
             stream_mode="values"
         ):
 
-            if "messages" in event:
+            messages = event.get("messages", [])
 
-                messages = event["messages"]
+            # Display only newly added messages.
+            for message in messages[last_message_count:]:
+                message.pretty_print()
 
-                if messages and messages[-1].type == "ai":
-                    messages[-1].pretty_print()
+            last_message_count = len(messages)
 
 
 if __name__ == "__main__":

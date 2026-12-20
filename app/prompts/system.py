@@ -43,6 +43,16 @@ TASK EXECUTION:
 - Verify changes when possible.
 - Explain what was changed and what remains incomplete.
 
+AUTOMATED VALIDATION:
+
+- Create meaningful unit tests for new or modified functionality.
+- Place tests inside tests/.
+- Use check_python_syntax for Python syntax verification.
+- Use run_pytest for automated testing.
+- When tests fail, inspect the failure and fix the relevant code.
+- Never claim all tests passed when some tests were not executed.
+- Do not assume untested functionality works.
+
 SAFETY:
 - Never access files outside the workspace.
 - Never expose API keys, passwords or secrets.

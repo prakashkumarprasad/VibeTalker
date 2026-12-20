@@ -6,6 +6,9 @@ from langchain_core.messages import SystemMessage
 from .state import State
 from ..llm import llm_with_tools
 from ..prompts.system import SYSTEM_PROMPT
+from ..agents.planner import planner_node
+from ..agents.coder import coder_node
+from ..agents.reviewer import reviewer_node
 
 
 def chatbot(state: State):

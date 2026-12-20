@@ -1,3 +1,5 @@
+from .testing import run_pytest
+
 from .filesystem import (
     list_files,
     read_file,
@@ -6,7 +8,10 @@ from .filesystem import (
     apply_patch
 )
 
-from .terminal import run_command
+from .terminal import (
+    check_python_syntax,
+    run_python_file
+)
 
 TOOLS = [
     list_files,
@@ -14,5 +19,7 @@ TOOLS = [
     search_code,
     write_file,
     apply_patch,
-    run_command
+    check_python_syntax,
+    run_python_file,
+    run_pytest
 ]

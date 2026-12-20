@@ -1,66 +1,98 @@
+
 import subprocess
+import sys
 from pathlib import Path
 from langchain.tools import tool
 
 from ..config import WORKSPACE_ROOT
 
-ALLOWED_COMMANDS = {
-    "python",
-    "py",
-    "pytest",
-    "git",
-    "javac",
-    "java",
-    "node"
-}
+
+def resolve_file(file_path: str):
+    """Resolve a Python file inside the workspace."""
+
+    path = (WORKSPACE_ROOT / file_path).resolve()
+
+    try:
+        path.relative_to(WORKSPACE_ROOT)
+    except ValueError:
+        raise ValueError("File is outside the workspace.")
+
+    if not path.is_file():
+        raise FileNotFoundError("Python file does not exist.")
+
+    if path.suffix.lower() != ".py":
+        raise ValueError("Only Python files can be executed.")
+
+    return path
+
 
 @tool
-def run_command(
-    executable: str,
-    arguments: list[str] = [],
-    timeout_seconds: int = 30
-):
+def check_python_syntax(file_path: str):
     """
-    Executes an allowed terminal program inside the workspace.
+    Checks a Python file for syntax errors without executing it.
 
-    Use this to run Python scripts, Java programs, tests,
-    Git inspection commands and other supported operations.
-
-    executable: Program to execute, such as python or pytest.
-    arguments: List of command-line arguments.
-    timeout_seconds: Maximum execution time.
+    Use this after creating or modifying a Python file.
     """
 
     try:
-        executable_name = Path(executable).name.lower()
-
-        if executable_name not in ALLOWED_COMMANDS:
-            return "Error: This executable is not allowed."
-
-        # Restrict Git to read-only inspection for now.
-        if executable_name == "git":
-            if not arguments or arguments[0] not in {
-                "status", "diff", "log", "show", "branch"
-            }:
-                return "Blocked: This Git operation requires approval."
-
-        # Do not allow inline Python code execution for now.
-        if executable_name in {"python", "py"}:
-            if "-c" in arguments:
-                return "Blocked: Inline Python execution is not allowed."
-
-        timeout_seconds = max(1, min(timeout_seconds, 60))
+        path = resolve_file(file_path)
 
         result = subprocess.run(
-            [executable, *arguments],
+            [sys.executable, "-m", "py_compile", str(path)],
             cwd=WORKSPACE_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            shell=False
+        )
+
+        if result.returncode == 0:
+            return f"Syntax check passed: {file_path}"
+
+        return f"Syntax errors:\n{result.stderr}"
+
+    except Exception as e:
+        return f"Syntax check failed: {str(e)}"
+
+
+@tool
+def run_python_file(
+    file_path: str,
+    input_text: str = "",
+    timeout_seconds: int = 15
+):
+    """
+    Executes a Python file inside the workspace.
+
+    Use this when the user requests execution or when testing is
+    necessary and safe.
+
+    For interactive programs, provide input_text.
+    Example input_text: "2 + 3\\nexit\\n"
+
+    Do not use bash, shell commands, heredocs or Python -c.
+    """
+
+    try:
+        path = resolve_file(file_path)
+
+        if not 1 <= timeout_seconds <= 60:
+            return "Error: Timeout must be between 1 and 60 seconds."
+
+        result = subprocess.run(
+            [sys.executable, str(path)],
+            cwd=path.parent,
+            input=input_text,
             capture_output=True,
             text=True,
             timeout=timeout_seconds,
             shell=False
         )
 
-        output = (result.stdout or "") + (result.stderr or "")
+        output = result.stdout or ""
+
+        if result.stderr:
+            output += "\nErrors:\n" + result.stderr
 
         return (
             f"Exit code: {result.returncode}\n"
@@ -68,7 +100,7 @@ def run_command(
         )
 
     except subprocess.TimeoutExpired:
-        return "Error: Command execution timed out."
+        return "Error: Program execution timed out."
 
     except Exception as e:
-        return f"Error executing command: {str(e)}"
+        return f"Execution failed: {str(e)}"

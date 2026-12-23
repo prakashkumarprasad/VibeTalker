@@ -1,9 +1,13 @@
 
+import logging
+import re
+
 from pydantic import BaseModel, Field, ConfigDict
 from ..guardrails.prompt_injection import (
     untrusted_context_message,
     mark_tool_messages_untrusted,
 )
+from ..guardrails.terminal_output import is_execution_failure
 
 from langchain_core.messages import (
     SystemMessage,
@@ -13,6 +17,8 @@ from langchain_core.messages import (
 
 from ..llm import llm
 
+
+logger = logging.getLogger(__name__)
 
 MAX_REVIEW_ATTEMPTS = 2
 
@@ -97,6 +103,11 @@ TESTING TOOL AVAILABILITY:
 - If test coverage is incomplete, request the missing tests.
 - Distinguish syntax validation from functional testing.
 - A successful syntax check alone does not prove functionality.
+- For Java, JavaScript, TypeScript, C and C++ tasks, verify that
+  compile_and_run reported COMPILE_RESULT: PASSED (or SKIPPED for
+  interpreted languages) and RUN_RESULT: PASSED.
+- Earlier fixed failures are acceptable only when the latest
+  compile_and_run result passed.
 
 ==================== CODE QUALITY ====================
 
@@ -207,6 +218,7 @@ def validate_execution(state):
     validation_tools = {
         "check_python_syntax",
         "run_python_file",
+        "compile_and_run",
         "run_pytest"
     }
 
@@ -222,11 +234,45 @@ def validate_execution(state):
             + ", ".join(sorted(missing_validation))
         )
 
-    # Inspect actual tool results.
-    for message in tool_messages:
+    # Map tool call IDs to their arguments so results can be grouped by target.
+    call_args = {}
 
-        name = message.name
+    for message in task_messages:
+        for call in getattr(message, "tool_calls", []) or []:
+            call_id = call.get("id")
+            if call_id:
+                call_args[call_id] = call.get("args", {}) or {}
+
+    # Only the latest result for each tool/target pair counts, so an
+    # earlier failure that was later fixed does not reject the task.
+    latest_results = {}
+
+    for message in tool_messages:
+        name = message.name or "unknown"
         content = str(message.content).strip()
+        args = call_args.get(
+            getattr(message, "tool_call_id", ""),
+            {}
+        ) or {}
+
+        target = (
+            args.get("file_path")
+            or args.get("test_path")
+            or args.get("directory")
+            or args.get("path")
+            or args.get("query")
+            or ""
+        )
+
+        if name == "compile_and_run" and not target:
+            match = re.search(r"(?m)^File:\s*(.+)$", content)
+            target = match.group(1).strip() if match else ""
+
+        latest_results[(name, str(target))] = content
+
+    compile_results = []
+
+    for (name, _), content in latest_results.items():
 
         # Verify file creation.
         if name == "write_file":
@@ -268,6 +314,11 @@ def validate_execution(state):
                     "Python program execution failed."
                 )
 
+        # Verify multi-language compilation and execution.
+        elif name == "compile_and_run":
+
+            compile_results.append(content)
+
         # Check for errors in other tools.
         elif name in {
             "list_files",
@@ -286,6 +337,19 @@ def validate_execution(state):
                     f"{name} failed: {content[:500]}"
                 )
 
+    # Every tracked file must pass its latest compile_and_run result.
+    for last_compile in compile_results:
+
+        if (
+            is_execution_failure(last_compile)
+            or "RUN_RESULT: PASSED" not in last_compile
+            or "COMPILE_RESULT: FAILED" in last_compile
+        ):
+            issues.append(
+                "Compilation or program execution did not pass."
+            )
+            break
+
     return list(dict.fromkeys(issues))
 
 
@@ -293,10 +357,7 @@ def validate_execution(state):
 
 def reviewer_node(state):
 
-    print(
-        "\n[VibeTalker] Reviewer checking task...",
-        flush=True
-    )
+    logger.info("Reviewer checking task...")
 
     plan = state.get("task_plan") or {}
 
@@ -324,13 +385,10 @@ def reviewer_node(state):
                 feedback="\n".join(issues)
             )
 
-            print(
-                "\n[VibeTalker] Deterministic validation failed:",
-                flush=True
+            logger.info(
+                "Deterministic validation failed: %s",
+                issues,
             )
-
-            for issue in issues:
-                print(f"- {issue}", flush=True)
 
         else:
 
@@ -368,10 +426,7 @@ def reviewer_node(state):
                 # STEP 3: LLM-based semantic review.
                 try:
 
-                    print(
-                        "[VibeTalker] Running semantic review...",
-                        flush=True
-                    )
+                    logger.info("Running semantic review...")
 
                     result = reviewer_llm.invoke(messages)
 
@@ -387,9 +442,11 @@ def reviewer_node(state):
     # STEP 4: Update review attempts.
     review_count = state.get("review_count", 0) + 1
 
-    print("\n[VibeTalker] Review Result:", flush=True)
-    print("Approved:", result.approved, flush=True)
-    print("Feedback:", result.feedback, flush=True)
+    logger.info(
+        "Review result: approved=%s feedback=%s",
+        result.approved,
+        result.feedback,
+    )
 
     update = {
         "review_count": review_count,
@@ -406,10 +463,7 @@ def reviewer_node(state):
         and review_count >= MAX_REVIEW_ATTEMPTS
     ):
 
-        print(
-            "\n[VibeTalker] Maximum review attempts reached.",
-            flush=True
-        )
+        logger.info("Maximum review attempts reached.")
 
         update["messages"] = [
             AIMessage(

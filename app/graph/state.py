@@ -17,3 +17,6 @@ class State(TypedDict, total=False):
     final_review: str
 
     approval_status: str
+
+    fix_attempts: int
+    verify_file: str

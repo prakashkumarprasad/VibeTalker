@@ -1,3 +1,4 @@
+import logging
 from typing import Any, Literal
 
 from langchain_core.messages import AIMessage, ToolMessage
@@ -6,9 +7,16 @@ from langgraph.prebuilt import ToolNode
 from langgraph.types import interrupt
 
 from .state import State
-from .nodes import planner_node, coder_node, reviewer_node
+from ..agents.planner import planner_node
+from ..agents.coder import coder_node
+from ..agents.reviewer import reviewer_node
+from ..agents.fixer import fixer_node, MAX_FIX_ATTEMPTS
 from ..tools import TOOLS
 from ..guardrails.approval import requires_human_approval
+from ..guardrails.terminal_output import is_repairable_failure
+
+
+logger = logging.getLogger(__name__)
 
 
 def preview_value(value: Any, limit: int = 1200) -> Any:
@@ -42,10 +50,7 @@ def preview_value(value: Any, limit: int = 1200) -> Any:
 
 def approval_node(state: State):
 
-    print(
-        "\n[VibeTalker] Checking tool approval requirements...",
-        flush=True
-    )
+    logger.info("Checking tool approval requirements...")
 
     last_message = state["messages"][-1]
 
@@ -90,10 +95,7 @@ def approval_node(state: State):
             )
         })
 
-    print(
-        "[VibeTalker] Human approval required.",
-        flush=True
-    )
+    logger.info("Human approval required.")
 
     # Pause graph execution and wait for human input.
     decision = interrupt({
@@ -117,10 +119,7 @@ def approval_node(state: State):
 
     if approved:
 
-        print(
-            "[VibeTalker] Human approved the operation.",
-            flush=True
-        )
+        logger.info("Human approved the operation.")
 
         return {
             "approval_status": "approved"
@@ -153,15 +152,45 @@ def approval_node(state: State):
         )
     )
 
-    print(
-        "[VibeTalker] Operation rejected. Nothing was executed.",
-        flush=True
-    )
+    logger.info("Operation rejected. Nothing was executed.")
 
     return {
         "approval_status": "rejected",
         "messages": rejection_messages
     }
+
+
+def trailing_tool_batch(messages) -> list[ToolMessage]:
+    """Return the consecutive ToolMessages at the end of the history."""
+
+    batch = []
+
+    for message in reversed(messages):
+        if isinstance(message, ToolMessage):
+            batch.append(message)
+        else:
+            break
+
+    batch.reverse()
+
+    return batch
+
+
+def route_after_tools(
+    state: State
+) -> Literal["fixer", "executor"]:
+
+    if state.get("fix_attempts", 0) >= MAX_FIX_ATTEMPTS:
+        return "executor"
+
+    for message in trailing_tool_batch(state["messages"]):
+        if (
+            message.name == "compile_and_run"
+            and is_repairable_failure(str(message.content))
+        ):
+            return "fixer"
+
+    return "executor"
 
 
 def route_after_executor(
@@ -180,10 +209,12 @@ def route_after_approval(
     state: State
 ) -> Literal["tools", "end"]:
 
-    if state.get("approval_status") in {
-        "approved",
-        "not_required"
-    }:
+    last_message = state["messages"][-1]
+
+    if (
+        state.get("approval_status") in {"approved", "not_required"}
+        and getattr(last_message, "tool_calls", None)
+    ):
         return "tools"
 
     return "end"
@@ -211,6 +242,7 @@ def create_chat_graph(checkpointer):
     graph_builder.add_node("executor", coder_node)
     graph_builder.add_node("approval", approval_node)
     graph_builder.add_node("tools", ToolNode(tools=TOOLS))
+    graph_builder.add_node("fixer", fixer_node)
     graph_builder.add_node("reviewer", reviewer_node)
 
     # Start with planning.
@@ -238,8 +270,18 @@ def create_chat_graph(checkpointer):
         }
     )
 
-    # Tools return to Executor.
-    graph_builder.add_edge("tools", "executor")
+    # Fixer patches go through the same approval gate.
+    graph_builder.add_edge("fixer", "approval")
+
+    # Tools return to Fixer on failed runs, otherwise to Executor.
+    graph_builder.add_conditional_edges(
+        "tools",
+        route_after_tools,
+        {
+            "fixer": "fixer",
+            "executor": "executor"
+        }
+    )
 
     # Reviewer -> Executor or END.
     graph_builder.add_conditional_edges(

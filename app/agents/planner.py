@@ -1,9 +1,13 @@
 
-from langchain_core.messages import SystemMessage
+import logging
+
+from langchain_core.messages import HumanMessage, SystemMessage
 
 from ..llm import llm
 from ..schemas.plan import TaskPlan
-from langchain_core.messages import HumanMessage, SystemMessage
+
+
+logger = logging.getLogger(__name__)
 
 
 
@@ -42,7 +46,12 @@ You must NOT execute tools, write code, modify files or run commands.
    Execute a Python file inside the workspace.
    It supports providing input to interactive programs.
 
-8. run_pytest
+8. compile_and_run
+   Compile (when required) and run Python, Java, JavaScript,
+   TypeScript, C or C++ source files inside the workspace.
+   Supports providing input to interactive programs.
+
+9. run_pytest
    Runs automated tests using pytest.
 
 ==================== PLANNING RULES ====================
@@ -109,14 +118,12 @@ Examples:
 - Set task_type to execution when the primary objective is
   to execute or test existing code.
 - Use check_python_syntax for Python syntax validation.
-- Use run_python_file when Python execution is necessary.
-- For interactive Python programs, plan to provide appropriate
-  input through run_python_file.
-- For non-Python programming languages, plan source-file
-  creation and modification only unless a compatible
-  execution tool is available.
-- Do not plan Python execution tools for Java, JavaScript or
-  other languages they do not support.
+- Use compile_and_run to compile and run Python, Java,
+  JavaScript, TypeScript, C or C++ source files.
+- Include compile_and_run after creating or modifying any
+  runnable source file so failures can be fixed automatically.
+- For interactive programs, plan to provide appropriate
+  input through compile_and_run or run_python_file.
 - Do not assume a program executed successfully before receiving
   its actual execution result.
 
@@ -132,13 +139,11 @@ AUTOMATED TESTING:
   - Include positive cases, negative cases and edge cases.
 
 - For non-Python functionality:
-  - Plan tests only when a compatible testing environment
-    is available.
-  - Never schedule Python testing tools for non-Python code.
-  - If no compatible testing tool exists, plan source-file
-    creation only.
-  - Explicitly identify compilation and execution as
-    unverified.
+  - Use compile_and_run to verify compilation and execution
+    of Java, JavaScript, TypeScript, C and C++ files.
+  - Use run_pytest only for Python test suites.
+  - If a compatible testing tool does not exist, plan
+    source-file creation and compile_and_run verification.
 
 - Do not generate unnecessary tests for documentation-only
   changes or simple source-code generation tasks.
@@ -233,7 +238,7 @@ planner_llm = llm.with_structured_output(
 
 def planner_node(state):
 
-    print("\n[VibeTalker] Planner analyzing request...", flush=True)
+    logger.info("Planner analyzing request...")
 
     # Get the latest user message only.
     user_message = next(
@@ -255,16 +260,11 @@ def planner_node(state):
 
     plan = planner_llm.invoke(messages)
 
-    print("\n[VibeTalker] Execution Plan:", flush=True)
-
-    for index, step in enumerate(plan.steps, start=1):
-        print(
-            f"{index}. {step.description} [{step.tool}]",
-            flush=True
-        )
-
-    if not plan.steps:
-        print("No tools required.", flush=True)
+    logger.info(
+        "Execution plan: %s",
+        [(step.description, step.tool) for step in plan.steps]
+        or "No tools required.",
+    )
 
     # Record where the current user task starts.
     task_start_index = len(state["messages"]) - 1
@@ -275,6 +275,8 @@ def planner_node(state):
         "review_feedback": "",
         "review_count": 0,
         "task_complete": False,
-        "final_review": ""
+        "final_review": "",
+        "fix_attempts": 0,
+        "verify_file": ""
     }
 

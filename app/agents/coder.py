@@ -1,5 +1,7 @@
 
 import json
+import logging
+
 from langchain_core.messages import SystemMessage
 
 from ..guardrails.prompt_injection import (
@@ -12,12 +14,14 @@ from ..tools import TOOLS
 from ..prompts.system import SYSTEM_PROMPT
 
 
+logger = logging.getLogger(__name__)
+
 coder_llm = llm.bind_tools(TOOLS)
 
 
 def coder_node(state):
 
-    print("\n[VibeTalker] Executor working...", flush=True)
+    logger.info("Executor working...")
 
     messages = [SYSTEM_PROMPT]
     messages.append(
@@ -37,13 +41,16 @@ def coder_node(state):
 
     For Python validation:
     - Use check_python_syntax.
-    - Use run_python_file when appropriate.
+    - Use compile_and_run to execute the file (supports input_text).
     - Use run_pytest for automated tests.
 
-    For Java and other non-Python languages:
+    For Java, JavaScript, TypeScript, C and C++:
     - Use the registered file tools to create or modify source files.
-    - Do not attempt program execution when a compatible
-    execution tool is unavailable.
+    - Use compile_and_run to compile and execute the file.
+    - Inspect COMPILE_RESULT, RUN_RESULT and terminal output.
+    - If compilation or execution fails, the Fixer proposes a
+      patch. After the patch is applied, re-run compile_and_run
+      to verify the fix.
     - Clearly report when compilation or execution has not
     been verified.
 
@@ -91,15 +98,35 @@ TOOL AVAILABILITY:
             )
         )
 
+    verify_file = state.get("verify_file")
+
+    if verify_file:
+        messages.append(
+            SystemMessage(
+                content=(
+                    f"FIX VERIFICATION: '{verify_file}' was just patched "
+                    "by the Fixer. Re-run compile_and_run on that file now "
+                    "to verify the fix."
+                )
+            )
+        )
+
     messages.extend(
-    mark_tool_messages_untrusted(state["messages"])
-)
+        mark_tool_messages_untrusted(state["messages"])
+    )
 
     response = coder_llm.invoke(messages)
 
-    print("[VibeTalker] Executor response received!", flush=True)
-    print("Tool calls:", response.tool_calls, flush=True)
+    logger.info("Executor response received; tool calls: %s", response.tool_calls)
 
-    return {
+    update = {
         "messages": [response]
     }
+
+    if any(
+        call.get("name") == "compile_and_run"
+        for call in getattr(response, "tool_calls", []) or []
+    ):
+        update["verify_file"] = ""
+
+    return update

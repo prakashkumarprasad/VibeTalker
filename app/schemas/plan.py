@@ -16,8 +16,9 @@ class PlanStep(BaseModel):
         "search_code",
         "write_file",
         "apply_patch",
-        "check_python_syntax",  
+        "check_python_syntax",
         "run_python_file",
+        "compile_and_run",
         "run_pytest",
         "none"
     ] = Field(

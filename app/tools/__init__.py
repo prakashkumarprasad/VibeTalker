@@ -10,7 +10,8 @@ from .filesystem import (
 
 from .terminal import (
     check_python_syntax,
-    run_python_file
+    run_python_file,
+    compile_and_run
 )
 
 TOOLS = [
@@ -21,5 +22,6 @@ TOOLS = [
     apply_patch,
     check_python_syntax,
     run_python_file,
+    compile_and_run,
     run_pytest
 ]

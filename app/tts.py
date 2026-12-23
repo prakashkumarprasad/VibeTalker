@@ -18,12 +18,50 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 PIPER_MODEL_DIR = PROJECT_ROOT / "models" / "piper"
 
+# Spoken answers are capped to keep playback short (about 30 seconds).
+MAX_SPEECH_SECONDS = 30
+MAX_SPEECH_WORDS = 70
+
 
 # Supported voice models.
 VOICE_MODELS = {
     "en": "en_US-lessac-medium",
     "hi": "hi_IN-pratham-medium",
 }
+
+
+def limit_speech_text(text: str, max_words: int = MAX_SPEECH_WORDS) -> str:
+    """Shorten text so spoken playback stays around 30 seconds."""
+
+    words = text.split()
+
+    if len(words) <= max_words:
+        return text
+
+    shortened = " ".join(words[:max_words]).rstrip(",;:-")
+
+    if not shortened.endswith((".", "!", "?")):
+        shortened += "."
+
+    return shortened
+
+
+def trim_wav_file(path: Path, max_seconds: int = MAX_SPEECH_SECONDS) -> None:
+    """Cut a WAV file to at most max_seconds of audio."""
+
+    with wave.open(str(path), "rb") as wav_file:
+        params = wav_file.getparams()
+
+        max_frames = params.framerate * max_seconds
+
+        if params.nframes <= max_frames:
+            return
+
+        frames = wav_file.readframes(max_frames)
+
+    with wave.open(str(path), "wb") as trimmed_file:
+        trimmed_file.setparams(params)
+        trimmed_file.writeframes(frames)
 
 
 def clean_text_for_speech(text: str) -> str:
@@ -155,23 +193,30 @@ def load_voice(model_name: str):
 def speak_text(
     text: str,
     reference_text: str = "",
+    on_status=None,
 ) -> bool:
     """
     Convert the final VibeTalker response to speech.
 
     Uses local Piper TTS and Windows WAV playback.
     Returns True when playback succeeds.
+
+    on_status receives progress messages (defaults to print).
     """
 
+    notify = on_status or print
+
     if sys.platform != "win32":
-        print("[TTS] This playback implementation requires Windows.")
+        notify("TTS requires Windows.")
         return False
 
     speech_text = clean_text_for_speech(text)
 
     if not speech_text:
-        print("[TTS] No readable text available.")
+        notify("No readable text available for speech.")
         return False
+
+    speech_text = limit_speech_text(speech_text)
 
     language = select_voice_language(
         response_text=speech_text,
@@ -184,8 +229,7 @@ def speak_text(
 
     try:
 
-        print(f"[TTS] Selected language: {language}")
-        print(f"[TTS] Loading voice: {model_name}")
+        notify("Speaking final response...")
 
         voice = load_voice(model_name)
 
@@ -204,10 +248,13 @@ def speak_text(
                 wav_file,
             )
 
+        # Never play more than 30 seconds of audio.
+        trim_wav_file(audio_path, MAX_SPEECH_SECONDS)
+
         # Play audio synchronously on Windows.
         import winsound
 
-        print("[TTS] Speaking response...")
+        notify("Speaking response...")
 
         winsound.PlaySound(
             str(audio_path),
@@ -218,7 +265,7 @@ def speak_text(
 
     except Exception as exc:
 
-        print(f"[TTS] Speech generation failed: {exc}")
+        notify(f"Speech generation failed: {exc}")
 
         return False
 
@@ -230,6 +277,6 @@ def speak_text(
             try:
                 audio_path.unlink()
             except OSError:
-                print(
-                    f"[TTS] Could not delete temporary file: {audio_path}"
+                notify(
+                    f"Could not delete temporary file: {audio_path}"
                 )

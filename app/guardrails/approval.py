@@ -1,6 +1,7 @@
 APPROVAL_REQUIRED_TOOLS = {
     "apply_patch",
     "run_python_file",
+    "compile_and_run",
     "run_pytest",
 }
 

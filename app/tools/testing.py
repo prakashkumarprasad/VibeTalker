@@ -1,6 +1,6 @@
 
+import logging
 import subprocess
-import sys
 
 from langchain.tools import tool
 
@@ -45,7 +45,10 @@ def run_pytest(test_path: str = "tests", timeout_seconds: int = 60):
         ):
             return "PYTEST_RESULT: BLOCKED - Expected a test directory or Python file."
 
-        print(f"[VibeTalker] Running pytest on: {target}")
+        logging.getLogger(__name__).info(
+            "Running pytest on: %s",
+            target
+        )
 
         result = subprocess.run(
           build_allowed_command("run_pytest", target),

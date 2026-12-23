@@ -1,4 +1,3 @@
-import json
 import speech_recognition as sr
 
 from langgraph.checkpoint.mongodb import MongoDBSaver
@@ -28,173 +27,54 @@ config = {
 
 
 # ==========================================================
-# VOICE INPUT WITH TRANSCRIPT CONFIRMATION
+# VOICE INPUT
 # ==========================================================
 
-def get_confirmed_voice_input():
+def listen_once():
+    """Record one phrase and return the recognized transcript."""
 
-    while True:
-
-        try:
-
-            with sr.Microphone() as source:
-
-                print("\nListening...")
-
-                r.adjust_for_ambient_noise(
-                    source,
-                    duration=1
-                )
-
-                r.pause_threshold = 2
-
-                audio = r.listen(
-                    source,
-                    timeout=5,
-                    phrase_time_limit=30
-                )
-
-            print("Recognizing speech...")
-
-            transcript = r.recognize_google(
-                audio,
-                language="en-IN"
+    try:
+        with sr.Microphone() as source:
+            r.adjust_for_ambient_noise(source, duration=1)
+            r.pause_threshold = 2
+            audio = r.listen(
+                source,
+                timeout=5,
+                phrase_time_limit=30
             )
 
-        except sr.WaitTimeoutError:
+        return r.recognize_google(audio, language="en-IN")
 
-            print("\nNo speech detected.")
+    except sr.WaitTimeoutError:
+        raise RuntimeError("No speech detected.")
 
-            retry = input(
-                "[1] Record again\n"
-                "[2] Return to main menu\n"
-                "Choose: "
-            ).strip()
+    except sr.UnknownValueError:
+        raise RuntimeError("Could not understand what was said.")
 
-            if retry == "1":
-                continue
+    except sr.RequestError as exc:
+        raise RuntimeError(f"Speech recognition error: {exc}")
 
-            return None
+    except OSError as exc:
+        raise RuntimeError(f"Microphone error: {exc}")
 
-        except sr.UnknownValueError:
 
-            print("\nSorry, I couldn't understand what you said.")
-
-            retry = input(
-                "[1] Record again\n"
-                "[2] Return to main menu\n"
-                "Choose: "
-            ).strip()
-
-            if retry == "1":
-                continue
-
-            return None
-
-        except sr.RequestError as exc:
-
-            print(f"\nSpeech recognition error: {exc}")
-
-            retry = input(
-                "[1] Try again\n"
-                "[2] Return to main menu\n"
-                "Choose: "
-            ).strip()
-
-            if retry == "1":
-                continue
-
-            return None
-
-        except OSError as exc:
-
-            print(f"\nMicrophone error: {exc}")
-            return None
-
-        # Display the transcript once for confirmation.
-        print("\n" + "=" * 55)
-        print("VIBETALKER - SPEECH RECOGNITION")
-        print("=" * 55)
-
-        print(f"\nYou said:\n{transcript}")
-
-        print("\n" + "-" * 55)
-        print("What would you like to do?")
-        print("1. Go ahead")
-        print("2. Record again")
-        print("3. Return to main menu")
-
-        choice = input("\nChoose (1/2/3): ").strip()
-
-        if choice == "1":
-
-            return transcript
-
-        elif choice == "2":
-
-            print("\nRecording again...")
-            continue
-
-        elif choice == "3":
-
-            return None
-
-        else:
-
-            print("Invalid choice. Returning to confirmation.")
+def handle_voice(ui):
+    try:
+        ui.set_status("Listening...")
+        transcript = listen_once()
+        ui.set_input_text(transcript)
+        ui.show_notice(
+            "Transcript loaded. Edit it if needed and press Enter to send."
+        )
+    except Exception as exc:
+        ui.show_error(str(exc))
+    finally:
+        ui.stop_status()
 
 
 # ==========================================================
-# MAIN INPUT MENU
+# GRAPH STREAMING
 # ==========================================================
-
-def get_user_query():
-
-    while True:
-
-        print("\n" + "=" * 55)
-        print("              VIBETALKER")
-        print("=" * 55)
-
-        print("\nSelect input method:")
-        print("1. Write the query")
-        print("2. Speak")
-        print("3. Exit")
-
-        choice = input("\nEnter your choice (1/2/3): ").strip()
-
-        if choice == "1":
-
-            query = input("\nWrite your query: ").strip()
-
-            if query:
-                return query
-
-            print("Query cannot be empty.")
-
-        elif choice == "2":
-
-            query = get_confirmed_voice_input()
-
-            if query:
-                return query
-
-            print("\nReturning to main menu.")
-
-        elif choice == "3":
-
-            return None
-
-        else:
-
-            print("Invalid choice. Please select 1, 2 or 3.")
-
-
-# ==========================================================
-# HUMAN APPROVAL
-# ==========================================================
-
-
 
 def run_graph_with_activity(
     graph,
@@ -297,20 +177,14 @@ def run_graph_with_activity(
     return latest_state
 
 
-
-
-
 def invoke_with_approval(
     graph,
     inputs,
     config,
-    langfuse_client=None,
-    langfuse_handler=None,
-    ui=None,
+    langfuse_client,
+    langfuse_handler,
+    ui,
 ):
-
-    if ui is None:
-        ui = VibeTerminal()
 
     # Initial execution.
     result = run_graph_with_activity(
@@ -328,6 +202,8 @@ def invoke_with_approval(
 
         interrupts = result["__interrupt__"]
 
+        payload = None
+
         for interrupt_event in interrupts:
 
             payload = getattr(
@@ -336,19 +212,10 @@ def invoke_with_approval(
                 interrupt_event,
             )
 
-            ui.show_approval(payload)
+        decision = ui.request_approval(payload)
 
-        choice = ui.ask_approval()
-
-        decision = (
-            "approve"
-            if choice in {"y", "yes"}
-            else "reject"
-        )
-
-        ui.console.print(
-            f"\n[bold]Decision:[/] {decision.upper()}"
-        )
+        if getattr(ui, "is_quitting", False):
+            raise KeyboardInterrupt
 
         # Resume the same MongoDB checkpoint/thread.
         result = run_graph_with_activity(
@@ -364,7 +231,6 @@ def invoke_with_approval(
         )
 
     return result
-
 
 
 # ==========================================================
@@ -419,18 +285,101 @@ def get_final_assistant_response(messages):
 
 
 # ==========================================================
-# MAIN APPLICATION LOOP
+# TASK EXECUTION
 # ==========================================================
 
+def execute_task(
+    graph,
+    query,
+    config,
+    langfuse_client,
+    langfuse_handler,
+    ui,
+):
+
+    # Reset data from the previous task.
+    ui.reset_task()
+
+    # Display the user's actual request.
+    ui.show_request(query)
+
+    # Get the current conversation state.
+    snapshot = graph.get_state(config)
+
+    previous_messages = (
+        snapshot.values.get("messages", [])
+        if snapshot and snapshot.values
+        else []
+    )
+
+    message_count = len(previous_messages)
+
+    try:
+
+        result = invoke_with_approval(
+            graph=graph,
+            inputs={
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": query,
+                    }
+                ]
+            },
+            config=config,
+            langfuse_client=langfuse_client,
+            langfuse_handler=langfuse_handler,
+            ui=ui,
+        )
+
+        # Get messages generated during this request.
+        all_messages = result.get("messages", [])
+
+        new_messages = all_messages[message_count:]
+
+        # Extract the last assistant response.
+        final_response = get_final_assistant_response(
+            new_messages
+        )
+
+        ui.show_summary()
+
+        if final_response:
+
+            ui.show_final_response(final_response)
+
+            speak_text(
+                text=final_response,
+                reference_text=query,
+                on_status=ui.set_status,
+            )
+
+            ui.stop_status()
+
+        else:
+
+            ui.show_error(
+                "No final assistant response was returned."
+            )
+
+    except KeyboardInterrupt:
+
+        ui.stop_status()
+        ui.show_notice("Task interrupted by user.")
+
+    except Exception as exc:
+
+        ui.stop_status()
+        ui.show_error(
+            f"{type(exc).__name__}: {exc}"
+        )
+
+
+# ==========================================================
+# MAIN APPLICATION
+# ==========================================================
 
 def main():
-
-    langfuse_client = None
-    langfuse_handler = None
-
-    ui = VibeTerminal()
-
-    ui.banner()
 
     langfuse_client, langfuse_handler = initialize_langfuse()
 
@@ -442,120 +391,27 @@ def main():
                 checkpointer=checkpointer
             )
 
-            if langfuse_handler:
-                ui.console.print(
-                    "[green]✓ Langfuse tracing enabled[/green]"
-                )
-            else:
-                ui.console.print(
-                    "[yellow]Langfuse tracing disabled[/yellow]"
-                )
-
-            while True:
-
-                query = get_user_query()
-
-                if query is None:
-
-                    ui.console.print(
-                        "\n[bold cyan]VibeTalker shutting down. Goodbye![/bold cyan]"
-                    )
-                    break
-
-                # Reset data from the previous task.
-                ui.reset_task()
-
-                # Display the user's actual request.
-                ui.show_request(query)
-
-                # Get the current conversation state.
-                snapshot = graph.get_state(config)
-
-                previous_messages = (
-                    snapshot.values.get("messages", [])
-                    if snapshot and snapshot.values
-                    else []
+            def task_handler(query, ui):
+                execute_task(
+                    graph=graph,
+                    query=query,
+                    config=config,
+                    langfuse_client=langfuse_client,
+                    langfuse_handler=langfuse_handler,
+                    ui=ui,
                 )
 
-                message_count = len(previous_messages)
+            app = VibeTerminal(
+                task_handler=task_handler,
+                voice_handler=handle_voice,
+                tracing_enabled=langfuse_handler is not None,
+            )
 
-                try:
-
-                    result = invoke_with_approval(
-                        graph=graph,
-                        inputs={
-                            "messages": [
-                                {
-                                    "role": "user",
-                                    "content": query,
-                                }
-                            ]
-                        },
-                        config=config,
-                        langfuse_client=langfuse_client,
-                        langfuse_handler=langfuse_handler,
-                        ui=ui,
-                    )
-
-                    # Get messages generated during this request.
-                    all_messages = result.get("messages", [])
-
-                    new_messages = all_messages[message_count:]
-
-                    # Extract the last assistant response.
-                    final_response = get_final_assistant_response(
-                        new_messages
-                    )
-
-                    # Display task summary and final response.
-                    ui.show_summary()
-
-                    if final_response:
-
-                        ui.show_final_response(final_response)
-
-                        ui.console.print(
-                            "\n[dim]Speaking final response...[/dim]"
-                        )
-
-                        speak_text(
-                            text=final_response,
-                            reference_text=query,
-                        )
-
-                    else:
-
-                        ui.show_error(
-                            "No final assistant response was returned."
-                        )
-
-                except KeyboardInterrupt:
-
-                    ui.stop_status()
-
-                    ui.console.print(
-                        "\n[yellow]Task interrupted by user.[/yellow]"
-                    )
-
-                    continue
-
-                except Exception as exc:
-
-                    ui.show_error(
-                        f"{type(exc).__name__}: {exc}"
-                    )
-
-                    continue
-
-                ui.console.print(
-                    "\n[bold green]✓ Ready for the next request.[/bold green]"
-                )
+            app.run()
 
     finally:
 
-        ui.stop_status()
         flush_langfuse(langfuse_client)
-
 
 
 if __name__ == "__main__":

@@ -1,22 +1,30 @@
+"""Local Piper TTS with lazy optional imports and cross-platform playback.
+
+Heavy/optional dependencies (``piper_tts``, ``langdetect``) are imported only
+when speech is actually requested so the rest of VibeTalker can run without
+them. Audio playback is delegated to :mod:`app.voice.playback`, which supports
+Windows (winsound) and macOS/Linux command line players.
+"""
+
 import re
-import sys
 import tempfile
 import wave
-
 from functools import lru_cache
 from pathlib import Path
 
-from langdetect import detect, DetectorFactory, LangDetectException
+from .cancellation import CancellationToken
+from .config import PIPER_MODEL_DIR, TTS_ENABLED
+from .observability.redaction import redact_sensitive_text
+from .voice.playback import (
+    PlaybackUnavailable,
+    play_audio_file,
+)
 
-from piper_tts import PiperVoice
-
-
-# Make language detection more consistent.
-DetectorFactory.seed = 0
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
-PIPER_MODEL_DIR = PROJECT_ROOT / "models" / "piper"
+# Kept as a module variable so tests/configuration can override it.
+PIPER_MODEL_DIR = Path(PIPER_MODEL_DIR)
 
 # Spoken answers are capped to keep playback short (about 30 seconds).
 MAX_SPEECH_SECONDS = 30
@@ -129,12 +137,18 @@ def detect_supported_language(
         return "hi"
 
     try:
+        from langdetect import DetectorFactory, detect
+    except ImportError:
+        return None
+
+    try:
+        DetectorFactory.seed = 0
         language = detect(text)
 
         if language in VOICE_MODELS:
             return language
 
-    except LangDetectException:
+    except Exception:
         pass
 
     return None
@@ -187,33 +201,54 @@ def load_voice(model_name: str):
             f"Piper voice configuration not found: {config_path}"
         )
 
+    try:
+        from piper_tts import PiperVoice
+    except ImportError as exc:
+        raise RuntimeError(
+            "Piper TTS is not installed. Install the optional voice "
+            "dependencies to enable speech output."
+        ) from exc
+
     return PiperVoice.load(str(model_path))
+
+
+def _safe_notify(notify, message: str) -> None:
+    try:
+        notify(message)
+    except Exception:
+        pass
 
 
 def speak_text(
     text: str,
     reference_text: str = "",
     on_status=None,
+    *,
+    token: CancellationToken | None = None,
+    backend_name: str | None = None,
+    max_seconds: int = MAX_SPEECH_SECONDS,
 ) -> bool:
     """
-    Convert the final VibeTalker response to speech.
+    Convert the final VibeTalker response to speech and play it.
 
-    Uses local Piper TTS and Windows WAV playback.
-    Returns True when playback succeeds.
-
-    on_status receives progress messages (defaults to print).
+    Uses local Piper TTS and a cross-platform playback backend. Returns True
+    only when playback completed successfully. Supports cooperative
+    cancellation through ``token`` and always removes temporary audio.
     """
 
     notify = on_status or print
 
-    if sys.platform != "win32":
-        notify("TTS requires Windows.")
+    if not TTS_ENABLED:
+        _safe_notify(notify, "Speech output is disabled.")
+        return False
+
+    if token is not None and token.is_cancelled():
         return False
 
     speech_text = clean_text_for_speech(text)
 
     if not speech_text:
-        notify("No readable text available for speech.")
+        _safe_notify(notify, "No readable text available for speech.")
         return False
 
     speech_text = limit_speech_text(speech_text)
@@ -229,7 +264,10 @@ def speak_text(
 
     try:
 
-        notify("Speaking final response...")
+        _safe_notify(notify, "Speaking final response...")
+
+        if token is not None and token.is_cancelled():
+            return False
 
         voice = load_voice(model_name)
 
@@ -248,24 +286,47 @@ def speak_text(
                 wav_file,
             )
 
-        # Never play more than 30 seconds of audio.
-        trim_wav_file(audio_path, MAX_SPEECH_SECONDS)
+        # Never play more than the configured audio duration.
+        trim_wav_file(audio_path, max_seconds)
 
-        # Play audio synchronously on Windows.
-        import winsound
+        if token is not None and token.is_cancelled():
+            return False
 
-        notify("Speaking response...")
+        _safe_notify(notify, "Speaking response...")
 
-        winsound.PlaySound(
-            str(audio_path),
-            winsound.SND_FILENAME,
+        played = play_audio_file(
+            audio_path,
+            token=token,
+            backend_name=backend_name,
+            max_seconds=max_seconds,
         )
+
+        if not played:
+            if token is not None and token.is_cancelled():
+                _safe_notify(notify, "Speech playback cancelled.")
+            else:
+                _safe_notify(notify, "Speech playback did not complete.")
+            return False
 
         return True
 
-    except Exception as exc:
+    except (PlaybackUnavailable, FileNotFoundError, RuntimeError, OSError, wave.Error) as exc:
 
-        notify(f"Speech generation failed: {exc}")
+        _safe_notify(
+            notify,
+            "Speech generation or playback failed: "
+            + redact_sensitive_text(str(exc)),
+        )
+
+        return False
+
+    except Exception as exc:  # pragma: no cover - defensive containment
+
+        _safe_notify(
+            notify,
+            "Speech generation failed: "
+            + redact_sensitive_text(f"{type(exc).__name__}: {exc}"),
+        )
 
         return False
 
@@ -277,6 +338,7 @@ def speak_text(
             try:
                 audio_path.unlink()
             except OSError:
-                notify(
+                _safe_notify(
+                    notify,
                     f"Could not delete temporary file: {audio_path}"
                 )

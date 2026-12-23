@@ -1,4 +1,3 @@
-
 from typing import Annotated
 from typing_extensions import TypedDict
 from langgraph.graph.message import add_messages
@@ -17,6 +16,14 @@ class State(TypedDict, total=False):
     final_review: str
 
     approval_status: str
+    approval_binding: dict
 
+    executor_steps: int
     fix_attempts: int
     verify_file: str
+
+    patch_base_hash: str
+    patch_base_hash_file: str
+    last_fix_failure_hash: str
+    fix_history: list
+    patch_history: list

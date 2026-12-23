@@ -4,6 +4,7 @@ import logging
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from ..llm import llm
+from ..observability.redaction import redact_sensitive_text
 from ..schemas.plan import TaskPlan
 
 
@@ -258,7 +259,26 @@ def planner_node(state):
         user_message
     ]
 
-    plan = planner_llm.invoke(messages)
+    try:
+        plan = planner_llm.invoke(messages)
+        if not isinstance(plan, TaskPlan):
+            plan = TaskPlan.model_validate(plan)
+    except Exception as exc:
+        safe_error = redact_sensitive_text(
+            f"{type(exc).__name__}: {exc}"
+        )
+        logger.warning("Planner LLM call failed: %s", safe_error)
+        plan = TaskPlan(
+            task_type="general_question",
+            goal=(
+                "Planning failed; no tools will be executed. "
+                f"Error: {safe_error[:300]}"
+            ),
+            requires_tools=False,
+            acceptance_criteria=[],
+            steps=[],
+            safety_notes=["Planner failed; execution was not planned."],
+        )
 
     logger.info(
         "Execution plan: %s",
@@ -277,6 +297,14 @@ def planner_node(state):
         "task_complete": False,
         "final_review": "",
         "fix_attempts": 0,
-        "verify_file": ""
+        "verify_file": "",
+        "executor_steps": 0,
+        "approval_status": "",
+        "approval_binding": {},
+        "patch_base_hash": "",
+        "patch_base_hash_file": "",
+        "last_fix_failure_hash": "",
+        "fix_history": [],
+        "patch_history": [],
     }
 

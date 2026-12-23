@@ -1,5 +1,14 @@
+"""Failure detection and error location extraction for tool output.
+
+Parsing relies on the nonce-protected sections produced by the execution
+service so program stdout cannot spoof error locations or pass/fail markers.
+"""
+
+from __future__ import annotations
+
 import re
 
+from ..execution.outputs import parse_execution_output
 
 FAILURE_MARKERS = (
     "COMPILE_RESULT: FAILED",
@@ -13,6 +22,8 @@ NON_REPAIRABLE_MARKERS = (
     "Execution failed:",
     "Unsupported file type",
     "not installed",
+    "not available in the executor image",
+    "could not produce a safe patch",
 )
 
 JAVAC_PATTERN = re.compile(
@@ -22,6 +33,15 @@ JAVAC_PATTERN = re.compile(
 GCC_PATTERN = re.compile(
     r"(?m)^(?P<file>[^\r\n:]+):(?P<line>\d+):(?:\d+:)?\s*"
     r"(?:fatal )?error:\s*(?P<message>[^\r\n]+)"
+)
+
+TYPESCRIPT_PATTERNS = (
+    re.compile(
+        r"(?m)^(?P<file>[^\r\n(]+\.(?:ts|tsx))\((?P<line>\d+),(?P<column>\d+)\):\s*error\s+(?P<code>TS\d+):\s*(?P<message>[^\r\n]+)"
+    ),
+    re.compile(
+        r"(?m)^(?P<file>[^\r\n:]+\.(?:ts|tsx)):(?P<line>\d+):(?P<column>\d+)\s*-\s*error\s+(?P<code>TS\d+):\s*(?P<message>[^\r\n]+)"
+    ),
 )
 
 PYTHON_FRAME_PATTERN = re.compile(
@@ -49,61 +69,61 @@ def is_execution_failure(content: str) -> bool:
     if not isinstance(content, str):
         return False
 
-    return any(marker in content for marker in FAILURE_MARKERS)
+    parsed = parse_execution_output(content)
+    if parsed.compile_status in {"FAILED"} or parsed.run_status in {"FAILED"}:
+        return True
+    if parsed.timed_out or parsed.backend_error:
+        return True
+
+    if not parsed.compile_status and not parsed.run_status:
+        return content.strip().startswith(
+            ("Execution blocked:", "Execution failed:")
+        )
+    return False
 
 
 def is_repairable_failure(content: str) -> bool:
     """
     Return True only for real source-code compile/runtime failures.
-    Blocked operations and missing compilers are not code bugs.
+    Blocked operations, resource-limits, timeouts and missing compilers
+    are not source-code bugs and must not enter the Fixer loop.
     """
 
     if not isinstance(content, str):
         return False
 
-    if not is_execution_failure(content):
+    parsed = parse_execution_output(content)
+    if parsed.timed_out or parsed.backend_error:
         return False
 
-    if any(marker in content for marker in NON_REPAIRABLE_MARKERS):
-        return False
-
-    return (
-        "COMPILE_RESULT: FAILED" in content
-        or "RUN_RESULT: FAILED" in content
+    failed = (
+        parsed.compile_status == "FAILED" or parsed.run_status == "FAILED"
     )
+    if not failed:
+        return False
+
+    diagnostic_text = "\n".join(
+        part
+        for part in (parsed.compiler_output, parsed.stderr)
+        if part
+    )
+
+    if any(marker in diagnostic_text for marker in NON_REPAIRABLE_MARKERS):
+        return False
+
+    return True
 
 
 def _extract_error_sections(output: str) -> str:
-    """Keep only the Errors / Compiler output sections, not program stdout."""
+    """Keep only trusted error/compiler sections, never program stdout."""
 
-    collected = []
-    collecting = False
-
-    for line in output.splitlines():
-        stripped = line.strip()
-
-        if stripped in {"Errors:", "Compiler output:"}:
-            collecting = True
-            continue
-
-        if (
-            stripped == "Output:"
-            or stripped.startswith(
-                (
-                    "File:",
-                    "COMPILE_RESULT:",
-                    "RUN_RESULT:",
-                    "Exit code:",
-                )
-            )
-        ):
-            collecting = False
-            continue
-
-        if collecting:
-            collected.append(line)
-
-    return "\n".join(collected)
+    parsed = parse_execution_output(output)
+    parts = []
+    if parsed.compiler_output.strip():
+        parts.append(parsed.compiler_output)
+    if parsed.stderr.strip():
+        parts.append(parsed.stderr)
+    return "\n".join(parts)
 
 
 def _last_exception_message(text: str) -> str:
@@ -123,12 +143,34 @@ def extract_error_location(output: str) -> dict:
     from compiler, interpreter or runtime output.
     """
 
-    original = output if isinstance(output, str) else ""
+    parsed = parse_execution_output(
+        output if isinstance(output, str) else ""
+    )
+    error_text = _extract_error_sections(output if isinstance(output, str) else "")
 
-    # Ignore program stdout when dedicated error sections exist.
-    error_text = _extract_error_sections(original)
+    # Prefer dedicated error/compiler sections when available; otherwise fall
+    # back to raw text only for manually supplied diagnostic snippets (not
+    # when a formatted result with an untrusted Output section is present).
+    if error_text.strip():
+        text = error_text
+    elif any(
+        line.strip() in {"Compiler output:", "Errors:", "Output:", "Test output:"}
+        for line in (output if isinstance(output, str) else "").splitlines()
+    ):
+        text = ""
+    else:
+        text = output if isinstance(output, str) else ""
 
-    text = error_text if error_text.strip() else original
+    for pattern in TYPESCRIPT_PATTERNS:
+        match = pattern.search(text)
+        if match:
+            return {
+                "file": match.group("file").strip(),
+                "line": int(match.group("line")),
+                "message": (
+                    f"{match.group('code')}: {match.group('message')}".strip()
+                ),
+            }
 
     for pattern in (JAVAC_PATTERN, GCC_PATTERN):
         match = pattern.search(text)

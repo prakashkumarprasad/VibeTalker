@@ -1,15 +1,16 @@
+"""Executor agent (coder) node with bounded tool loops and error containment."""
 
 import json
 import logging
 
-from langchain_core.messages import SystemMessage
+from langchain_core.messages import AIMessage, SystemMessage
 
 from ..guardrails.prompt_injection import (
     untrusted_context_message,
     mark_tool_messages_untrusted,
 )
-
 from ..llm import llm
+from ..observability.redaction import redact_sensitive_text
 from ..tools import TOOLS
 from ..prompts.system import SYSTEM_PROMPT
 
@@ -18,10 +19,34 @@ logger = logging.getLogger(__name__)
 
 coder_llm = llm.bind_tools(TOOLS)
 
+MAX_EXECUTOR_STEPS = 12
+MAX_TOOL_CALLS_PER_BATCH = 8
+
 
 def coder_node(state):
 
     logger.info("Executor working...")
+
+    executor_steps = state.get("executor_steps", 0)
+
+    if executor_steps >= MAX_EXECUTOR_STEPS:
+        logger.warning(
+            "Executor reached the maximum number of steps (%s).",
+            MAX_EXECUTOR_STEPS,
+        )
+        return {
+            "messages": [
+                AIMessage(
+                    content=(
+                        "The Executor reached the maximum number of "
+                        "execution steps for this task and stopped to avoid "
+                        "an unbounded loop."
+                    )
+                )
+            ],
+            "verify_file": "",
+            "executor_steps": executor_steps,
+        }
 
     messages = [SYSTEM_PROMPT]
     messages.append(
@@ -52,7 +77,7 @@ def coder_node(state):
       patch. After the patch is applied, re-run compile_and_run
       to verify the fix.
     - Clearly report when compilation or execution has not
-    been verified.
+      been verified.
 
     Only perform actions necessary for the user's request.
     PROJECT EXPLORATION:
@@ -115,17 +140,71 @@ TOOL AVAILABILITY:
         mark_tool_messages_untrusted(state["messages"])
     )
 
-    response = coder_llm.invoke(messages)
+    try:
+        response = coder_llm.invoke(messages)
+    except Exception as exc:
+        safe_error = redact_sensitive_text(
+            f"{type(exc).__name__}: {exc}"
+        )
+        logger.warning("Executor LLM call failed: %s", safe_error)
+        return {
+            "messages": [
+                AIMessage(
+                    content=(
+                        "I couldn't complete the request because the "
+                        "language model call failed: "
+                        f"{safe_error[:300]}"
+                    )
+                )
+            ],
+            "executor_steps": executor_steps + 1,
+            "verify_file": "",
+        }
 
-    logger.info("Executor response received; tool calls: %s", response.tool_calls)
+    # Validate the shape of model-produced tool calls before routing them
+    # into the approval gate. Malformed calls are rejected fail-closed.
+    tool_calls = list(getattr(response, "tool_calls", []) or [])
+
+    malformed = False
+    if len(tool_calls) > MAX_TOOL_CALLS_PER_BATCH:
+        malformed = True
+    for call in tool_calls:
+        if (
+            not isinstance(call, dict)
+            or not isinstance(call.get("name"), str)
+            or not call.get("name")
+            or not isinstance(call.get("args"), dict)
+            or not isinstance(call.get("id"), str)
+            or not call.get("id")
+        ):
+            malformed = True
+            break
+
+    if malformed:
+        logger.warning("Executor returned a malformed tool-call batch; blocked.")
+        return {
+            "messages": [
+                AIMessage(
+                    content=(
+                        "The Executor proposed a malformed or oversized "
+                        "tool-call batch, so no tools were executed."
+                    )
+                )
+            ],
+            "executor_steps": executor_steps + 1,
+            "verify_file": "",
+        }
+
+    logger.info("Executor response received; tool calls: %s", tool_calls)
 
     update = {
-        "messages": [response]
+        "messages": [response],
+        "executor_steps": executor_steps + 1,
     }
 
     if any(
-        call.get("name") == "compile_and_run"
-        for call in getattr(response, "tool_calls", []) or []
+        call.get("name") in {"compile_and_run", "run_python_file"}
+        for call in tool_calls
     ):
         update["verify_file"] = ""
 

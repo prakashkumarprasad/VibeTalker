@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 import threading
 from typing import Any
@@ -15,9 +16,17 @@ from textual.binding import Binding
 from textual.containers import Container, Horizontal, VerticalScroll
 from textual.widgets import Button, Footer, Input, Markdown, Static
 
+from .cancellation import CancellationToken
 from .config import GROQ_MODEL, WORKSPACE_ROOT
+from .execution.outputs import (
+    parse_execution_output,
+    parse_pytest_output,
+)
 from .guardrails.terminal_output import is_execution_failure
+from .observability.redaction import redact_sensitive_text
 
+
+logger = logging.getLogger(__name__)
 
 SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
@@ -41,7 +50,8 @@ class VibeTerminal(App):
     }
 
     #app-header {
-        height: 1;
+        height: auto;
+        min-height: 1;
         background: #11161d;
         padding: 0 1;
     }
@@ -150,6 +160,7 @@ class VibeTerminal(App):
     BINDINGS = [
         Binding("ctrl+v", "voice", "Voice"),
         Binding("ctrl+q", "quit", "Quit"),
+        Binding("escape", "cancel", "Cancel"),
     ]
 
     TASK_LABELS = {
@@ -166,12 +177,14 @@ class VibeTerminal(App):
         task_handler,
         voice_handler,
         tracing_enabled: bool = False,
+        session_id: str = "",
     ):
         super().__init__()
 
         self._task_handler = task_handler
         self._voice_handler = voice_handler
         self._tracing_enabled = tracing_enabled
+        self._session_id = session_id or ""
 
         self._thread_id = threading.get_ident()
 
@@ -186,6 +199,7 @@ class VibeTerminal(App):
         self._status_label = ""
         self._spinner_index = 0
         self._spinner_timer = None
+        self._cancel_token: CancellationToken | None = None
 
         self._approval_pending = None
 
@@ -208,6 +222,11 @@ class VibeTerminal(App):
                 "tracing: on" if self._tracing_enabled else "tracing: off",
                 id="app-tracing"
             )
+            if self._session_id:
+                yield Static(
+                    f"session: {self._session_id[:8]}",
+                    id="app-session"
+                )
 
         yield VerticalScroll(id="conversation")
         yield Static("", id="status")
@@ -215,11 +234,46 @@ class VibeTerminal(App):
         yield Input(
             placeholder=(
                 "Ask VibeTalker to build or fix something "
-                "(/voice to speak, /exit to quit)"
+                "(/voice to speak, /exit to quit, Esc to cancel)"
             ),
             id="prompt"
         )
         yield Footer()
+
+    def _update_header_for_width(self, width: int | None = None) -> None:
+        """Keep the header readable on narrow terminals."""
+
+        try:
+            width = width or self.size.width
+            workspace = self.query_one("#app-workspace", Static)
+            model = self.query_one("#app-model", Static)
+            tracing = self.query_one("#app-tracing", Static)
+
+            full_workspace = f"cwd: {WORKSPACE_ROOT}"
+            if width < 70:
+                workspace.update("")
+                model.update("")
+                tracing.update("trace" if self._tracing_enabled else "")
+            elif width < 110:
+                workspace.update(
+                    "cwd: …" + str(WORKSPACE_ROOT)[-28:]
+                )
+                model.update(f"model: {GROQ_MODEL[:24]}")
+                tracing.update(
+                    "tracing: on" if self._tracing_enabled else "tracing: off"
+                )
+            else:
+                workspace.update(full_workspace)
+                model.update(f"model: {GROQ_MODEL}")
+                tracing.update(
+                    "tracing: on" if self._tracing_enabled else "tracing: off"
+                )
+        except Exception:
+            logger.debug("Could not update header layout", exc_info=True)
+
+    def on_resize(self, event) -> None:
+        size = getattr(event, "size", None)
+        self._update_header_for_width(getattr(size, "width", None))
 
     def on_mount(self) -> None:
         self._thread_id = threading.get_ident()
@@ -232,14 +286,40 @@ class VibeTerminal(App):
         )
 
         self.query_one("#prompt", Input).focus()
+        self._update_header_for_width()
+
+    @property
+    def cancellation_token(self) -> CancellationToken | None:
+        return self._cancel_token
+
+    def cancel_active_work(self) -> None:
+        """Best-effort cancellation of workers, pending approval, and audio."""
+
+        token = self._cancel_token
+        if token is not None:
+            token.cancel()
+
+        pending = self._approval_pending
+        if pending:
+            try:
+                pending["holder"]["decision"] = "reject"
+                pending["event"].set()
+            except Exception:
+                logger.debug(
+                    "Could not resolve pending approval during cleanup",
+                    exc_info=True,
+                )
+
+        try:
+            cancel_all = getattr(self.workers, "cancel_all", None)
+            if callable(cancel_all):
+                cancel_all()
+        except Exception:
+            logger.debug("Could not cancel Textual workers", exc_info=True)
 
     def on_unmount(self) -> None:
         self._quitting = True
-
-        pending = self._approval_pending
-
-        if pending:
-            pending["event"].set()
+        self.cancel_active_work()
 
     # ==========================================================
     # THREAD HELPERS
@@ -250,19 +330,27 @@ class VibeTerminal(App):
         return self._quitting
 
     def _dispatch(self, callback, *args) -> None:
-        """Run UI code on Textual's main thread."""
+        """Run UI code on Textual's main thread without silently losing errors."""
 
         if self._quitting:
             return
 
         if threading.get_ident() == self._thread_id:
-            callback(*args)
+            try:
+                callback(*args)
+            except Exception:
+                logger.exception(
+                    "UI callback failed: %s",
+                    getattr(callback, "__name__", repr(callback)),
+                )
         else:
             try:
                 self.call_from_thread(callback, *args)
             except Exception:
-                # The app may be shutting down while a worker is unwinding.
-                pass
+                logger.exception(
+                    "Could not dispatch UI callback: %s",
+                    getattr(callback, "__name__", repr(callback)),
+                )
 
     def _mount_widget(self, widget) -> None:
         conversation = self.query_one("#conversation", VerticalScroll)
@@ -362,9 +450,10 @@ class VibeTerminal(App):
         self._dispatch(self._show_request, query)
 
     def _show_notice(self, message: str) -> None:
+        safe_message = redact_sensitive_text(str(message))
         self._mount_widget(
             Static(
-                Text(message, style="#7a8899"),
+                Text(safe_message, style="#7a8899"),
                 classes="notice"
             )
         )
@@ -374,11 +463,12 @@ class VibeTerminal(App):
 
     def _show_error(self, error: str) -> None:
         self._clear_status()
+        safe_error = redact_sensitive_text(str(error))
 
         self._mount_widget(
             Static(
                 Panel(
-                    Text(error),
+                    Text(safe_error),
                     title="Execution error",
                     border_style="red"
                 ),
@@ -547,6 +637,8 @@ class VibeTerminal(App):
 
     @staticmethod
     def tool_summary(name: str, args: dict) -> str:
+        if not isinstance(args, dict):
+            args = {}
         path = (
             args.get("file_path")
             or args.get("test_path")
@@ -563,6 +655,9 @@ class VibeTerminal(App):
             ),
             "write_file": f"Creating file: {path}",
             "apply_patch": f"Updating file: {path}",
+            "rollback_patch": (
+                "Restoring backup: " + str(args.get("backup_id", ""))
+            ),
             "check_python_syntax": f"Checking Python syntax: {path}",
             "run_python_file": f"Running Python file: {path}",
             "compile_and_run": f"Compiling and running: {path}",
@@ -577,9 +672,13 @@ class VibeTerminal(App):
             calls = get_field(message, "tool_calls", []) or []
 
             for call in calls:
+                if not isinstance(call, dict):
+                    continue
 
                 name = call.get("name", "unknown")
                 args = call.get("args", {}) or {}
+                if not isinstance(args, dict):
+                    args = {}
 
                 summary = self.tool_summary(name, args)
 
@@ -598,54 +697,42 @@ class VibeTerminal(App):
                         "summary": summary
                     }
 
-                if name in {"write_file", "apply_patch"}:
-                    path = args.get("file_path") or args.get("path")
-
-                    if path and path not in self.changed_files:
-                        self.changed_files.append(path)
-
     @staticmethod
     def _compile_result_text(content: str) -> tuple[bool, str]:
-        failed = is_execution_failure(content)
+        parsed = parse_execution_output(content)
+        failed = is_execution_failure(content) or parsed.timed_out or parsed.backend_error
 
-        if not failed and "RUN_RESULT: PASSED" in content:
-            if "COMPILE_RESULT: PASSED" in content:
-                return True, "Compiled and ran successfully"
-
-            return True, "Ran successfully"
+        if not failed:
+            if parsed.compile_status in {"PASSED", "SKIPPED"} and parsed.run_status == "PASSED":
+                if parsed.compile_status == "PASSED":
+                    return True, "Compiled and ran successfully"
+                return True, "Ran successfully"
+            return False, "Execution result was not trusted"
 
         detail = ""
 
-        for line in content.splitlines():
+        diagnostic = "\n".join(
+            part for part in (parsed.compiler_output, parsed.stderr) if part
+        )
+        for line in diagnostic.splitlines():
             stripped = line.strip()
-
-            if any(
-                token in stripped
-                for token in (
-                    "Execution blocked:",
-                    "Execution failed:",
-                    "error:",
-                    "Error:",
-                    "Exception",
-                    "SyntaxError",
-                    "ReferenceError",
-                    "TypeError",
-                )
-            ):
+            if stripped:
                 detail = stripped[:140]
                 break
 
-        if "COMPILE_RESULT: FAILED" in content:
-            reason = "Compile failed"
-        elif "RUN_RESULT: FAILED" in content:
-            reason = "Run failed"
-        elif "Execution blocked:" in content:
+        if parsed.timed_out:
+            reason = "Timed out"
+        elif parsed.backend_error or "Execution blocked:" in (parsed.stderr or ""):
             reason = "Blocked"
+        elif parsed.compile_status == "FAILED":
+            reason = "Compile failed"
+        elif parsed.run_status == "FAILED":
+            reason = "Run failed"
         else:
             reason = "Execution failed"
 
         if detail:
-            return False, f"{reason}: {detail}"
+            return False, f"{reason}: {redact_sensitive_text(detail)}"
 
         return False, reason
 
@@ -687,6 +774,16 @@ class VibeTerminal(App):
                 Static(text, classes="tool-card")
             )
 
+    def _record_changed_file(self, content: str) -> None:
+        """Record a file only after a successful tool result."""
+
+        stripped = content.strip()
+        if ":" not in stripped:
+            return
+        path = stripped.split(":", 1)[1].strip().splitlines()[0].strip()
+        if path and path not in self.changed_files:
+            self.changed_files.append(path)
+
     def _show_tool_results(self, messages) -> None:
         for message in messages or []:
 
@@ -699,22 +796,12 @@ class VibeTerminal(App):
                 self._update_tool_card(message, success, summary)
 
             elif name == "run_pytest":
-                match = re.search(
-                    r"PYTEST_RESULT:\s*(PASSED|FAILED)",
-                    content,
-                    re.IGNORECASE
-                )
-
-                result = (
-                    match.group(1).upper()
-                    if match
-                    else "COMPLETED"
-                )
-
+                pytest_status, exit_code, output = parse_pytest_output(content)
+                result = pytest_status or "UNKNOWN"
                 test_line = next(
                     (
                         line.strip()
-                        for line in content.splitlines()
+                        for line in output.splitlines()
                         if re.search(
                             r"\d+\s+passed|\d+\s+failed",
                             line,
@@ -728,16 +815,21 @@ class VibeTerminal(App):
                     f"{result} {test_line}".strip()
                 )
 
+                passed = result == "PASSED" and exit_code == 0
                 self._update_tool_card(
                     message,
-                    result == "PASSED",
+                    passed,
                     f"Tests {result}: {test_line}".strip()
                 )
 
             elif name == "run_python_file":
+                parsed = parse_execution_output(content)
                 failed = (
                     status == "error"
-                    or "Exit code: 0" not in content
+                    or parsed.run_status != "PASSED"
+                    or parsed.exit_code != 0
+                    or parsed.timed_out
+                    or parsed.backend_error
                 )
 
                 self._update_tool_card(
@@ -750,9 +842,7 @@ class VibeTerminal(App):
             elif name == "check_python_syntax":
                 failed = (
                     status == "error"
-                    or "syntax error" in content.lower()
-                    or "error:" in content.lower()
-                    or content.lower().startswith("syntax check failed")
+                    or not content.strip().startswith("Syntax check passed:")
                 )
 
                 self._update_tool_card(
@@ -764,10 +854,11 @@ class VibeTerminal(App):
             elif name == "write_file":
                 failed = (
                     status == "error"
-                    or content.lower().startswith(
-                        ("error", "blocked", "execution")
-                    )
+                    or not content.strip().startswith("File successfully created:")
                 )
+
+                if not failed:
+                    self._record_changed_file(content)
 
                 self._update_tool_card(
                     message,
@@ -778,10 +869,11 @@ class VibeTerminal(App):
             elif name == "apply_patch":
                 failed = (
                     status == "error"
-                    or content.lower().startswith(
-                        ("error", "blocked", "patch failed")
-                    )
+                    or not content.strip().startswith("File successfully modified:")
                 )
+
+                if not failed:
+                    self._record_changed_file(content)
 
                 self._update_tool_card(
                     message,
@@ -789,8 +881,25 @@ class VibeTerminal(App):
                     "File update failed" if failed else "File updated"
                 )
 
+            elif name == "rollback_patch":
+                failed = (
+                    status == "error"
+                    or not content.strip().startswith("File successfully restored:")
+                )
+
+                self._update_tool_card(
+                    message,
+                    not failed,
+                    "Rollback failed" if failed else "File restored"
+                )
+
             else:
-                failed = status == "error"
+                failed = (
+                    status == "error"
+                    or content.strip().startswith(
+                        ("Error:", "Blocked:", "Access denied:")
+                    )
+                )
 
                 self._update_tool_card(
                     message,
@@ -859,6 +968,105 @@ class VibeTerminal(App):
     # HUMAN APPROVAL
     # ==========================================================
 
+    def _approval_body(self, payload) -> Group:
+        parts = []
+
+        if isinstance(payload, dict):
+            message = payload.get("message")
+            if message:
+                parts.append(
+                    Text(
+                        redact_sensitive_text(str(message)),
+                        style="bold",
+                    )
+                )
+
+            actions = payload.get("actions") or []
+            for action in actions:
+                if not isinstance(action, dict):
+                    continue
+                tool_name = str(action.get("tool", "unknown"))
+                required = bool(action.get("requires_approval", True))
+                title = (
+                    f"\nTool: {tool_name} "
+                    f"({'approval required' if required else 'automatic'})"
+                )
+                parts.append(Text(title, style="bold #e5c07b"))
+
+                diff = action.get("diff")
+                if isinstance(diff, str) and diff.strip():
+                    parts.append(Text("Proposed diff:", style="bold"))
+                    parts.append(
+                        Syntax(
+                            redact_sensitive_text(diff[:8000]),
+                            "diff",
+                            word_wrap=True,
+                        )
+                    )
+                else:
+                    arguments = action.get("arguments", {})
+                    try:
+                        rendered = json.dumps(
+                            arguments,
+                            indent=2,
+                            ensure_ascii=False,
+                            default=str,
+                        )
+                    except Exception:
+                        rendered = str(arguments)
+                    parts.append(
+                        Syntax(
+                            redact_sensitive_text(rendered[:8000]),
+                            "json",
+                            word_wrap=True,
+                        )
+                    )
+
+            extra = {
+                key: value
+                for key, value in payload.items()
+                if key not in {"message", "actions", "options"}
+            }
+            if extra:
+                try:
+                    rendered = json.dumps(
+                        extra,
+                        indent=2,
+                        ensure_ascii=False,
+                        default=str,
+                    )
+                except Exception:
+                    rendered = str(extra)
+                parts.append(
+                    Syntax(
+                        redact_sensitive_text(rendered[:4000]),
+                        "json",
+                        word_wrap=True,
+                    )
+                )
+        else:
+            try:
+                rendered = json.dumps(
+                    payload,
+                    indent=2,
+                    ensure_ascii=False,
+                    default=str,
+                )
+            except Exception:
+                rendered = str(payload)
+            parts.append(
+                Syntax(
+                    redact_sensitive_text(rendered[:8000]),
+                    "json",
+                    word_wrap=True,
+                )
+            )
+
+        if not parts:
+            parts.append(Text("Review the requested actions."))
+
+        return Group(*parts)
+
     def _show_approval_ui(self, payload, event, holder) -> None:
         if self._quitting:
             event.set()
@@ -867,13 +1075,6 @@ class VibeTerminal(App):
         area = self.query_one("#approval-area", Container)
 
         area.remove_children()
-
-        formatted = json.dumps(
-            payload,
-            indent=2,
-            ensure_ascii=False,
-            default=str,
-        )
 
         approve_button = Button(
             "Approve",
@@ -896,11 +1097,7 @@ class VibeTerminal(App):
         panel = Container(
             Static(
                 Panel(
-                    Syntax(
-                        formatted,
-                        "json",
-                        word_wrap=True
-                    ),
+                    self._approval_body(payload),
                     title="Human approval required",
                     border_style="yellow"
                 )
@@ -923,15 +1120,21 @@ class VibeTerminal(App):
         self.call_after_refresh(conversation.scroll_end, animate=False)
 
     def _hide_approval(self) -> None:
-        area = self.query_one("#approval-area", Container)
+        try:
+            area = self.query_one("#approval-area", Container)
 
-        area.remove_children()
-        area.styles.display = "none"
+            area.remove_children()
+            area.styles.display = "none"
+        except Exception:
+            logger.debug("Could not hide approval UI", exc_info=True)
 
         self._approval_pending = None
 
-        if not self.busy:
-            self.query_one("#prompt", Input).focus()
+        if not self.busy and not self._quitting:
+            try:
+                self.query_one("#prompt", Input).focus()
+            except Exception:
+                pass
 
     def _resolve_approval(self, decision: str) -> None:
         pending = self._approval_pending
@@ -954,11 +1157,12 @@ class VibeTerminal(App):
                 classes="notice"
             )
         )
+        self._hide_approval()
 
     def request_approval(self, payload) -> str:
         """
         Called from the worker thread. Blocks until the user clicks
-        Approve/Reject or presses y/n.
+        Approve/Reject or presses y/n, or the task is cancelled.
         """
 
         event = threading.Event()
@@ -975,20 +1179,27 @@ class VibeTerminal(App):
                 holder
             )
         except Exception:
+            logger.exception("Could not display approval prompt")
             return "reject"
 
-        while not event.wait(0.1):
-            if self._quitting:
-                return "reject"
-
-        decision = holder["decision"]
-
         try:
-            self.call_from_thread(self._hide_approval)
-        except Exception:
-            pass
+            while not event.wait(0.1):
+                if self._quitting:
+                    return "reject"
+                token = self._cancel_token
+                if token is not None and token.is_cancelled():
+                    holder["decision"] = "reject"
+                    return "reject"
 
-        return decision
+            return holder["decision"]
+        finally:
+            try:
+                self.call_from_thread(self._hide_approval)
+            except Exception:
+                logger.debug(
+                    "Could not hide approval prompt during cleanup",
+                    exc_info=True,
+                )
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         button_id = event.button.id
@@ -1045,29 +1256,52 @@ class VibeTerminal(App):
             return
 
         self.busy = True
+        self._cancel_token = CancellationToken()
         self.query_one("#prompt", Input).disabled = True
         self._set_status_label("Listening...")
 
         self.run_voice_worker()
 
     def action_quit(self) -> None:
+        self.cancel_active_work()
         self.exit()
+
+    def action_cancel(self) -> None:
+        """Cancel the active task/approval or clear a pending prompt."""
+
+        if self._approval_pending:
+            self._resolve_approval("reject")
+            return
+
+        if self.busy:
+            token = self._cancel_token
+            if token is not None:
+                token.cancel()
+            self._set_status_label("Cancelling...")
 
     def start_query(self, query: str) -> None:
         if self.busy:
             return
 
         self.busy = True
+        self._cancel_token = CancellationToken()
         self.query_one("#prompt", Input).disabled = True
 
         self.run_task_worker(query)
 
     def _finish_turn(self) -> None:
         self.busy = False
+        self._cancel_token = None
 
-        prompt = self.query_one("#prompt", Input)
-        prompt.disabled = False
-        prompt.focus()
+        if self._quitting:
+            return
+
+        try:
+            prompt = self.query_one("#prompt", Input)
+            prompt.disabled = False
+            prompt.focus()
+        except Exception:
+            logger.debug("Could not restore prompt focus", exc_info=True)
 
         self._clear_status()
 
@@ -1076,7 +1310,10 @@ class VibeTerminal(App):
         try:
             self._task_handler(query, self)
         except Exception as exc:
-            self.show_error(f"{type(exc).__name__}: {exc}")
+            logger.exception("Task worker failed")
+            self.show_error(
+                redact_sensitive_text(f"{type(exc).__name__}: {exc}")
+            )
         finally:
             self._dispatch(self._finish_turn)
 
@@ -1085,6 +1322,9 @@ class VibeTerminal(App):
         try:
             self._voice_handler(self)
         except Exception as exc:
-            self.show_error(str(exc))
+            logger.exception("Voice worker failed")
+            self.show_error(
+                redact_sensitive_text(f"{type(exc).__name__}: {exc}")
+            )
         finally:
             self._dispatch(self._finish_turn)

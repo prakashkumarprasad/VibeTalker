@@ -5,13 +5,14 @@ from .filesystem import (
     read_file,
     search_code,
     write_file,
-    apply_patch
+    apply_patch,
+    rollback_patch,
 )
 
 from .terminal import (
     check_python_syntax,
     run_python_file,
-    compile_and_run
+    compile_and_run,
 )
 
 TOOLS = [
@@ -20,8 +21,9 @@ TOOLS = [
     search_code,
     write_file,
     apply_patch,
+    rollback_patch,
     check_python_syntax,
     run_python_file,
     compile_and_run,
-    run_pytest
+    run_pytest,
 ]

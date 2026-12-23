@@ -1,26 +1,64 @@
+"""Independent reviewer: deterministic evidence checks + semantic review."""
 
+import json
 import logging
+import os
 import re
+from pathlib import Path
 
 from pydantic import BaseModel, Field, ConfigDict
+from langchain_core.messages import (
+    SystemMessage,
+    ToolMessage,
+    AIMessage,
+)
+
+from ..guardrails.path_validator import resolve_workspace_path
 from ..guardrails.prompt_injection import (
     untrusted_context_message,
     mark_tool_messages_untrusted,
 )
-from ..guardrails.terminal_output import is_execution_failure
-
-from langchain_core.messages import (
-    SystemMessage,
-    ToolMessage,
-    AIMessage
+from ..execution.outputs import (
+    parse_execution_output,
+    parse_pytest_output,
 )
-
 from ..llm import llm
+from ..observability.redaction import redact_sensitive_text
 
 
 logger = logging.getLogger(__name__)
 
 MAX_REVIEW_ATTEMPTS = 2
+
+VALIDATION_TOOLS = {
+    "check_python_syntax",
+    "run_python_file",
+    "compile_and_run",
+    "run_pytest",
+}
+
+TARGET_ARGUMENTS = {
+    "write_file": "file_path",
+    "apply_patch": "file_path",
+    "rollback_patch": "backup_id",
+    "check_python_syntax": "file_path",
+    "run_python_file": "file_path",
+    "compile_and_run": "file_path",
+    "run_pytest": "test_path",
+    "read_file": "file_path",
+    "search_code": "query",
+}
+
+HARDCODED_SECRET_PATTERNS = (
+    re.compile(
+        r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----"
+    ),
+    re.compile(
+        r"\b(?:gsk_[A-Za-z0-9_-]{16,}|sk-lf-[A-Za-z0-9_-]{16,}|"
+        r"pk-lf-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|"
+        r"github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,})\b"
+    ),
+)
 
 
 # -------------------- REVIEW SCHEMA --------------------
@@ -183,6 +221,178 @@ reviewer_llm = llm.with_structured_output(
 
 # -------------------- DETERMINISTIC VALIDATION --------------------
 
+def _text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return json.dumps(content, default=str)
+    return str(content)
+
+
+def _argument_target(name: str, args: dict, content: str) -> str:
+    target_arg = TARGET_ARGUMENTS.get(name)
+    target = args.get(target_arg, "") if target_arg and isinstance(args, dict) else ""
+
+    if not target and name == "list_files":
+        target = args.get("directory", "") if isinstance(args, dict) else ""
+
+    if isinstance(target, str):
+        target = target.strip()
+
+    if not target and name in {"compile_and_run", "run_python_file"}:
+        parsed = parse_execution_output(content)
+        target = parsed.label
+
+    return str(target or "")
+
+
+def _missing_target_argument(name: str, args, call_id_known: bool) -> bool:
+    if not call_id_known:
+        return False
+
+    target_arg = TARGET_ARGUMENTS.get(name)
+    if not target_arg:
+        return False
+
+    if not isinstance(args, dict):
+        return True
+
+    value = args.get(target_arg)
+    return not isinstance(value, str) or not value.strip()
+
+
+def _success_issue(name: str, content: str) -> str | None:
+    """Deterministically verify a single formatted tool result."""
+
+    stripped = content.strip()
+
+    if name == "write_file":
+        if (
+            not stripped.startswith("File successfully created:")
+            or stripped.startswith(("Error", "Blocked:"))
+        ):
+            return "File creation was not confirmed."
+        return None
+
+    if name == "apply_patch":
+        if (
+            not stripped.startswith("File successfully modified:")
+            or stripped.startswith(("Error", "Blocked:", "Patch failed"))
+        ):
+            return "File modification was not confirmed."
+        return None
+
+    if name == "rollback_patch":
+        if (
+            not stripped.startswith("File successfully restored:")
+            or stripped.startswith(("Error", "Blocked:"))
+        ):
+            return "File rollback was not confirmed."
+        return None
+
+    if name == "check_python_syntax":
+        if not stripped.startswith("Syntax check passed:"):
+            return "Python syntax validation failed or was not confirmed."
+        return None
+
+    if name == "run_pytest":
+        status, exit_code, _ = parse_pytest_output(content)
+        if status != "PASSED" or exit_code not in (0, None):
+            return "Automated tests did not pass."
+        if exit_code is None:
+            return "Automated test exit code was not confirmed."
+        return None
+
+    if name == "run_python_file":
+        parsed = parse_execution_output(content)
+        if (
+            parsed.run_status != "PASSED"
+            or parsed.exit_code != 0
+            or parsed.timed_out
+            or parsed.backend_error
+        ):
+            return "Python program execution failed."
+        return None
+
+    if name == "compile_and_run":
+        parsed = parse_execution_output(content)
+        if (
+            parsed.compile_status not in {"PASSED", "SKIPPED"}
+            or parsed.run_status != "PASSED"
+            or parsed.exit_code != 0
+            or parsed.timed_out
+            or parsed.backend_error
+            or "COMPILE_RESULT: FAILED" in content
+        ):
+            return "Compilation or program execution did not pass."
+        return None
+
+    if name in {"list_files", "read_file", "search_code"}:
+        if stripped.startswith(("Error", "Blocked:", "Access denied:")):
+            return f"{name} failed: {stripped[:500]}"
+        return None
+
+    if stripped.startswith(("Error:", "Blocked:", "Access denied:")):
+        return f"{name} failed: {stripped[:500]}"
+
+    return None
+
+
+def _security_and_syntax_issues(touched_files: set[str]) -> list[str]:
+    """Run deterministic syntax and secret checks on changed source files."""
+
+    issues: list[str] = []
+
+    for relative in sorted(touched_files):
+        try:
+            path = resolve_workspace_path(relative, must_exist=True)
+        except FileNotFoundError:
+            # Unit-test fixtures sometimes only contain message evidence.
+            continue
+        except (ValueError, OSError):
+            issues.append(
+                f"Modified target is blocked or outside the workspace: {relative}"
+            )
+            continue
+
+        if not path.is_file():
+            continue
+
+        suffix = path.suffix.lower()
+        if suffix not in {".py", ".json", ".js", ".mjs", ".cjs", ".ts", ".java", ".c", ".cc", ".cpp", ".cxx", ".txt", ".md"}:
+            continue
+
+        try:
+            with path.open("r", encoding="utf-8", newline="") as file:
+                source = file.read()
+        except (UnicodeDecodeError, OSError):
+            continue
+
+        if suffix == ".py":
+            try:
+                compile(source, relative, "exec")
+            except SyntaxError as exc:
+                issues.append(
+                    f"Python syntax check failed for {relative}: line "
+                    f"{exc.lineno}: {exc.msg}"
+                )
+
+        if suffix == ".json":
+            try:
+                json.loads(source)
+            except ValueError as exc:
+                issues.append(f"JSON validation failed for {relative}: {exc}")
+
+        for pattern in HARDCODED_SECRET_PATTERNS:
+            if pattern.search(source):
+                issues.append(
+                    f"Potential hardcoded secret detected in {relative}."
+                )
+                break
+
+    return issues
+
+
 def validate_execution(state):
 
     plan = state.get("task_plan") or {}
@@ -215,18 +425,9 @@ def validate_execution(state):
     issues = []
 
     # Check whether planned validation steps were executed.
-    validation_tools = {
-        "check_python_syntax",
-        "run_python_file",
-        "compile_and_run",
-        "run_pytest"
-    }
+    required_validation_tools = planned_tools & VALIDATION_TOOLS
 
-    required_validation_tools = planned_tools & validation_tools
-
-    missing_validation = (
-        required_validation_tools - executed_tools
-    )
+    missing_validation = required_validation_tools - executed_tools
 
     if missing_validation:
         issues.append(
@@ -239,6 +440,8 @@ def validate_execution(state):
 
     for message in task_messages:
         for call in getattr(message, "tool_calls", []) or []:
+            if not isinstance(call, dict):
+                continue
             call_id = call.get("id")
             if call_id:
                 call_args[call_id] = call.get("args", {}) or {}
@@ -249,106 +452,45 @@ def validate_execution(state):
 
     for message in tool_messages:
         name = message.name or "unknown"
-        content = str(message.content).strip()
-        args = call_args.get(
-            getattr(message, "tool_call_id", ""),
-            {}
-        ) or {}
+        content = _text(message.content)
+        call_id = getattr(message, "tool_call_id", "")
+        call_id_known = call_id in call_args
+        args = call_args.get(call_id, {}) or {}
 
-        target = (
-            args.get("file_path")
-            or args.get("test_path")
-            or args.get("directory")
-            or args.get("path")
-            or args.get("query")
-            or ""
-        )
+        if not isinstance(args, dict):
+            args = {}
 
-        if name == "compile_and_run" and not target:
-            match = re.search(r"(?m)^File:\s*(.+)$", content)
-            target = match.group(1).strip() if match else ""
-
-        latest_results[(name, str(target))] = content
-
-    compile_results = []
-
-    for (name, _), content in latest_results.items():
-
-        # Verify file creation.
-        if name == "write_file":
-
-            if "File successfully created:" not in content:
-                issues.append(
-                    "File creation was not confirmed."
-                )
-
-        # Verify file modification.
-        elif name == "apply_patch":
-
-            if "File successfully modified:" not in content:
-                issues.append(
-                    "File modification was not confirmed."
-                )
-
-        # Verify Python syntax.
-        elif name == "check_python_syntax":
-
-            if "Syntax check passed:" not in content:
-                issues.append(
-                    "Python syntax validation failed or was not confirmed."
-                )
-
-        # Verify pytest results.
-        elif name == "run_pytest":
-
-            if "PYTEST_RESULT: PASSED" not in content:
-                issues.append(
-                    "Automated tests did not pass."
-                )
-
-        # Verify Python execution.
-        elif name == "run_python_file":
-
-            if "Exit code: 0" not in content:
-                issues.append(
-                    "Python program execution failed."
-                )
-
-        # Verify multi-language compilation and execution.
-        elif name == "compile_and_run":
-
-            compile_results.append(content)
-
-        # Check for errors in other tools.
-        elif name in {
-            "list_files",
-            "read_file",
-            "search_code"
-        }:
-
-            failure_markers = (
-                "Error:",
-                "Access denied:",
-                "Blocked:",
-            )
-
-            if content.startswith(failure_markers):
-                issues.append(
-                    f"{name} failed: {content[:500]}"
-                )
-
-    # Every tracked file must pass its latest compile_and_run result.
-    for last_compile in compile_results:
-
-        if (
-            is_execution_failure(last_compile)
-            or "RUN_RESULT: PASSED" not in last_compile
-            or "COMPILE_RESULT: FAILED" in last_compile
-        ):
+        if _missing_target_argument(name, args, call_id_known):
             issues.append(
-                "Compilation or program execution did not pass."
+                f"{name} result is missing a valid target argument."
             )
-            break
+
+        target = _argument_target(name, args, content)
+        latest_results[(name, str(target))] = (content, call_id)
+
+    touched_files: set[str] = set()
+
+    for (name, target), (content, _) in latest_results.items():
+
+        issue = _success_issue(name, content)
+        if issue:
+            issues.append(issue)
+
+        if name == "write_file" and content.strip().startswith(
+            "File successfully created:"
+        ):
+            path = content.strip().split(":", 1)[1].strip() or target
+            if path:
+                touched_files.add(path)
+
+        if name == "apply_patch" and content.strip().startswith(
+            "File successfully modified:"
+        ):
+            path = content.strip().split(":", 1)[1].strip().splitlines()[0] or target
+            if path:
+                touched_files.add(path)
+
+    issues.extend(_security_and_syntax_issues(touched_files))
 
     return list(dict.fromkeys(issues))
 
@@ -409,52 +551,65 @@ def reviewer_node(state):
             else:
 
                 messages = [
-                SystemMessage(content=REVIEWER_PROMPT),
+                    SystemMessage(content=REVIEWER_PROMPT),
 
-                untrusted_context_message(
-                source="execution_plan",
-                content=plan,
-                ),  
-            ]
+                    untrusted_context_message(
+                        source="execution_plan",
+                        content=plan,
+                    ),
+                ]
 
                 messages.extend(
-                mark_tool_messages_untrusted(
-                task_messages[-30:]
+                    mark_tool_messages_untrusted(
+                        task_messages[-30:]
+                    )
                 )
-            )
 
                 # STEP 3: LLM-based semantic review.
                 try:
 
                     logger.info("Running semantic review...")
 
-                    result = reviewer_llm.invoke(messages)
+                    raw_result = reviewer_llm.invoke(messages)
 
-                except Exception as e:
+                    if isinstance(raw_result, ReviewResult):
+                        result = raw_result
+                    else:
+                        result = ReviewResult.model_validate(raw_result)
+
+                except Exception as exc:
+
+                    logger.warning(
+                        "Reviewer LLM call failed: %s",
+                        redact_sensitive_text(f"{type(exc).__name__}: {exc}"),
+                    )
 
                     result = ReviewResult(
                         approved=False,
                         feedback=(
-                            f"Reviewer could not complete validation: {str(e)}"
+                            "Reviewer could not complete semantic validation: "
+                            + redact_sensitive_text(str(exc))[:300]
                         )
                     )
 
     # STEP 4: Update review attempts.
     review_count = state.get("review_count", 0) + 1
 
+    safe_feedback = redact_sensitive_text(str(result.feedback or ""))
+
     logger.info(
         "Review result: approved=%s feedback=%s",
         result.approved,
-        result.feedback,
+        safe_feedback,
     )
 
     update = {
         "review_count": review_count,
-        "task_complete": result.approved,
+        "task_complete": bool(result.approved),
         "review_feedback": (
-            "" if result.approved else result.feedback
+            "" if result.approved else safe_feedback
         ),
-        "final_review": result.feedback
+        "final_review": safe_feedback,
     }
 
     # STEP 5: Stop after the maximum attempts.
@@ -470,7 +625,7 @@ def reviewer_node(state):
                 content=(
                     "I couldn't fully complete or verify the task "
                     "after the maximum review attempts.\n\n"
-                    + result.feedback
+                    + safe_feedback
                 )
             )
         ]

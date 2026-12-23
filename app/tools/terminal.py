@@ -1,19 +1,23 @@
+"""File validation tools and isolated code execution tools."""
+
+from __future__ import annotations
+
+import ast
+import logging
 import os
 import re
-import subprocess
-import tempfile
 from pathlib import Path
 
 from langchain.tools import tool
 
 from ..config import WORKSPACE_ROOT
+from ..execution.languages import detect_java_entry, get_runtime_for_suffix
+from ..execution.outputs import format_execution_output, format_failure_output
+from ..execution.service import get_execution_service
+from ..guardrails.command_validator import validate_input_text, validate_timeout
 from ..guardrails.path_validator import resolve_workspace_path
-from ..guardrails.command_validator import (
-    build_allowed_command,
-    build_output_path,
-    validate_timeout,
-    validate_input_text
-)
+
+logger = logging.getLogger(__name__)
 
 MAX_OUTPUT_CHARS = 12000
 
@@ -27,15 +31,12 @@ RUNNABLE_SUFFIXES = {
     ".c",
     ".cpp",
     ".cc",
-    ".cxx"
+    ".cxx",
 }
 
 
-def resolve_file(file_path: str):
-    path = resolve_workspace_path(
-        file_path,
-        must_exist=True
-    )
+def resolve_file(file_path: str) -> Path:
+    path = resolve_workspace_path(file_path, must_exist=True)
 
     if not path.is_file():
         raise ValueError("Expected a file.")
@@ -46,11 +47,8 @@ def resolve_file(file_path: str):
     return path
 
 
-def resolve_source_file(file_path: str):
-    path = resolve_workspace_path(
-        file_path,
-        must_exist=True
-    )
+def resolve_source_file(file_path: str) -> Path:
+    path = resolve_workspace_path(file_path, must_exist=True)
 
     if not path.is_file():
         raise ValueError("Expected a file.")
@@ -63,22 +61,6 @@ def resolve_source_file(file_path: str):
     return path
 
 
-def detect_java_entry(path: Path) -> str:
-    """Return the Java fully qualified class name for a source file."""
-
-    try:
-        source = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return path.stem
-
-    match = re.search(r"(?m)^\s*package\s+([\w.]+)\s*;", source)
-
-    if match:
-        return f"{match.group(1)}.{path.stem}"
-
-    return path.stem
-
-
 def format_run_output(
     label: str,
     compile_status: str,
@@ -86,39 +68,25 @@ def format_run_output(
     exit_code: int,
     stdout: str = "",
     stderr: str = "",
-    compile_output: str = ""
+    compile_output: str = "",
 ) -> str:
-    parts = [
-        f"File: {label}",
-        f"COMPILE_RESULT: {compile_status}",
-        f"RUN_RESULT: {run_status}",
-        f"Exit code: {exit_code}",
-        f"Output:\n{stdout[:MAX_OUTPUT_CHARS]}",
-    ]
-
-    if stderr.strip():
-        parts.append(f"Errors:\n{stderr[:MAX_OUTPUT_CHARS]}")
-
-    if compile_output.strip():
-        parts.append(
-            f"Compiler output:\n{compile_output[:MAX_OUTPUT_CHARS]}"
-        )
-
-    return "\n".join(parts)
-
-
-def format_failure(label: str, message: str) -> str:
-    return format_run_output(
-        label,
-        "FAILED",
-        "NOT_RUN",
-        1,
-        stderr=message
+    return format_execution_output(
+        label=label,
+        compile_status=compile_status,
+        run_status=run_status,
+        exit_code=exit_code,
+        stdout=stdout,
+        stderr=stderr,
+        compiler_output=compile_output,
     )
 
 
+def format_failure(label: str, message: str) -> str:
+    return format_failure_output(label, message)
+
+
 def build_python_env(cache_dir: Path | None = None) -> dict:
-    """Avoid writing __pycache__ files into the workspace."""
+    """Compatibility helper for setting a bytecode cache prefix."""
 
     env = os.environ.copy()
 
@@ -132,107 +100,88 @@ def build_python_env(cache_dir: Path | None = None) -> dict:
 def check_python_syntax(file_path: str):
     """
     Checks a Python file for syntax errors without executing it.
+
+    Parsing is performed in-process with ``ast.parse`` and never executes the
+    source file.
     """
 
     try:
         path = resolve_file(file_path)
 
-        command = build_allowed_command(
-            "python_syntax",
-            path
-        )
+        try:
+            with path.open("r", encoding="utf-8", newline="") as source_file:
+                source = source_file.read()
+        except UnicodeDecodeError:
+            return f"Syntax check failed: unsupported file encoding for {file_path}."
 
-        with tempfile.TemporaryDirectory(
-            prefix="vibetalker_pycache_"
-        ) as cache_dir:
-            result = subprocess.run(
-                command,
-                cwd=WORKSPACE_ROOT,
-                capture_output=True,
-                text=True,
-                timeout=15,
-                shell=False,
-                env=build_python_env(Path(cache_dir).resolve())
+        try:
+            ast.parse(source, filename=file_path)
+        except SyntaxError as exc:
+            line = exc.lineno or 1
+            offset = exc.offset or 1
+            message = exc.msg or "invalid syntax"
+            return (
+                "Syntax errors:\n"
+                f"{file_path}:{line}:{offset}: SyntaxError: {message}"
             )
 
-        if result.returncode == 0:
-            return f"Syntax check passed: {file_path}"
+        return f"Syntax check passed: {file_path}"
 
-        return f"Syntax errors:\n{result.stderr}"
-
-    except Exception as e:
-        return f"Syntax check failed: {str(e)}"
+    except Exception as exc:
+        return f"Syntax check failed: {exc}"
 
 
 @tool
 def run_python_file(
     file_path: str,
     input_text: str = "",
-    timeout_seconds: int = 15
+    timeout_seconds: int = 15,
 ):
     """
-    Executes a Python file inside the workspace.
+    Executes a Python file inside an isolated Docker sandbox.
 
     For interactive programs, provide input_text.
     Do not use shell commands or Python -c.
     """
 
+    label = file_path
+
     try:
         path = resolve_file(file_path)
+        label = path.relative_to(WORKSPACE_ROOT).as_posix()
 
-        timeout_seconds = validate_timeout(
-            timeout_seconds,
-            maximum=60
-        )
-
+        timeout_seconds = validate_timeout(timeout_seconds, maximum=60)
         input_text = validate_input_text(input_text)
 
-        command = build_allowed_command(
-            "run_python",
-            path
+        outcome = get_execution_service().execute_source(
+            WORKSPACE_ROOT,
+            label,
+            timeout_seconds,
+            input_text,
+            run_only=True,
         )
+        return outcome.render()
 
-        result = subprocess.run(
-            command,
-            cwd=path.parent,
-            input=input_text,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            shell=False
-        )
+    except ValueError as exc:
+        return format_failure(label, f"Execution blocked: {exc}")
 
-        output = result.stdout or ""
-
-        if result.stderr:
-            output += "\nErrors:\n" + result.stderr
-
-        return (
-            f"Exit code: {result.returncode}\n"
-            f"Output:\n{output[:12000]}"
-        )
-
-    except subprocess.TimeoutExpired:
-        return "Error: Program execution timed out."
-
-    except ValueError as e:
-        return f"Execution blocked: {str(e)}"
-
-    except Exception as e:
-        return f"Execution failed: {str(e)}"
+    except Exception as exc:
+        logger.exception("run_python_file failed")
+        return format_failure(label, f"Execution failed: {exc}")
 
 
 @tool
 def compile_and_run(
     file_path: str,
     input_text: str = "",
-    timeout_seconds: int = 30
+    timeout_seconds: int = 30,
 ):
     """
-    Compiles (when required) and runs a source file inside the workspace.
+    Compiles (when required) and runs a source file in an isolated sandbox.
 
     Supports Python (.py), Java (.java), JavaScript (.js/.mjs/.cjs),
-    TypeScript (.ts), C (.c) and C++ (.cpp/.cc/.cxx).
+    TypeScript (.ts with real tsc type checking), C (.c) and
+    C++ (.cpp/.cc/.cxx).
     For interactive programs, provide input_text.
     """
 
@@ -240,143 +189,26 @@ def compile_and_run(
 
     try:
         path = resolve_source_file(file_path)
+        label = path.relative_to(WORKSPACE_ROOT).as_posix()
 
-        label = str(path.relative_to(WORKSPACE_ROOT))
+        # Validate suffix early through the extensible runtime registry.
+        get_runtime_for_suffix(path.suffix.lower())
 
-        timeout_seconds = validate_timeout(
-            timeout_seconds,
-            maximum=60
-        )
-
+        timeout_seconds = validate_timeout(timeout_seconds, maximum=60)
         input_text = validate_input_text(input_text)
 
-        suffix = path.suffix.lower()
+        outcome = get_execution_service().execute_source(
+            WORKSPACE_ROOT,
+            label,
+            timeout_seconds,
+            input_text,
+            run_only=False,
+        )
+        return outcome.render()
 
-        with tempfile.TemporaryDirectory(
-            prefix="vibetalker_build_"
-        ) as temp_dir:
+    except ValueError as exc:
+        return format_failure(label, f"Execution blocked: {exc}")
 
-            build_dir = Path(temp_dir).resolve()
-
-            compile_step = None
-
-            if suffix == ".py":
-                compile_step = build_allowed_command(
-                    "python_syntax",
-                    path
-                )
-            elif suffix == ".java":
-                compile_step = build_allowed_command(
-                    "compile_java",
-                    path,
-                    build_dir
-                )
-            elif suffix in {".js", ".mjs", ".cjs"}:
-                compile_step = build_allowed_command(
-                    "check_javascript",
-                    path
-                )
-            elif suffix in {".c", ".cpp", ".cc", ".cxx"}:
-                operation = "compile_c" if suffix == ".c" else "compile_cpp"
-
-                compile_step = build_allowed_command(
-                    operation,
-                    path,
-                    build_dir
-                )
-
-            compile_status = "SKIPPED"
-            compile_output = ""
-
-            if compile_step is not None:
-
-                try:
-                    compiled = subprocess.run(
-                        compile_step,
-                        cwd=WORKSPACE_ROOT,
-                        capture_output=True,
-                        text=True,
-                        timeout=60,
-                        shell=False,
-                        env=build_python_env(build_dir)
-                    )
-                except subprocess.TimeoutExpired:
-                    return format_run_output(
-                        label,
-                        "FAILED",
-                        "NOT_RUN",
-                        1,
-                        stderr="Compilation timed out."
-                    )
-
-                compile_output = (
-                    (compiled.stdout or "") + (compiled.stderr or "")
-                )
-
-                if compiled.returncode != 0:
-                    return format_run_output(
-                        label,
-                        "FAILED",
-                        "NOT_RUN",
-                        compiled.returncode,
-                        compile_output=compile_output
-                    )
-
-                compile_status = "PASSED"
-
-            if suffix == ".py":
-                run_step = build_allowed_command("run_python", path)
-            elif suffix == ".java":
-                run_step = build_allowed_command(
-                    "run_java",
-                    path,
-                    build_dir,
-                    detect_java_entry(path)
-                )
-            elif suffix in {".js", ".mjs", ".cjs"}:
-                run_step = build_allowed_command("run_node", path)
-            elif suffix == ".ts":
-                run_step = build_allowed_command("run_typescript", path)
-            else:
-                run_step = build_allowed_command(
-                    "run_binary",
-                    build_output_path(build_dir)
-                )
-
-            try:
-                result = subprocess.run(
-                    run_step,
-                    cwd=path.parent,
-                    input=input_text,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_seconds,
-                    shell=False,
-                    env=build_python_env(build_dir)
-                )
-            except subprocess.TimeoutExpired:
-                return format_run_output(
-                    label,
-                    compile_status,
-                    "FAILED",
-                    1,
-                    stderr="Program execution timed out."
-                )
-
-            run_status = "PASSED" if result.returncode == 0 else "FAILED"
-
-            return format_run_output(
-                label,
-                compile_status,
-                run_status,
-                result.returncode,
-                stdout=result.stdout or "",
-                stderr=result.stderr or "",
-                compile_output=compile_output
-            )
-
-    except ValueError as e:
-        return format_failure(label, f"Execution blocked: {str(e)}")
-
-    except Exception as e:
-        return format_failure(label, f"Execution failed: {str(e)}")
+    except Exception as exc:
+        logger.exception("compile_and_run failed")
+        return format_failure(label, f"Execution failed: {exc}")

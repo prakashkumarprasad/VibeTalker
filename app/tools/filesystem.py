@@ -1,53 +1,97 @@
+"""Workspace filesystem tools with atomic writes, backups, and safe search."""
 
-import os
+from __future__ import annotations
+
+import difflib
 import fnmatch
+import logging
+import os
 from pathlib import Path
+
 from langchain.tools import tool
 
+from ..config import (
+    IGNORED_DIRS,
+    MAX_FILE_SIZE,
+    WORKSPACE_ROOT,
+)
+from ..guardrails import backup as backup_store
 from ..guardrails.path_validator import (
-    resolve_workspace_path,
-    is_sensitive_path,
+    BLOCKED_DIRECTORIES,
     is_link_or_junction,
-    validate_content_size
+    is_sensitive_path,
+    resolve_workspace_path,
+    validate_content_size,
+    validate_workspace_root,
 )
 
-from ..config import (
-    WORKSPACE_ROOT,
-    IGNORED_DIRS,
-    MAX_FILE_SIZE
-)   
+logger = logging.getLogger(__name__)
+
+MAX_PATCH_RESULT_CHARS = 6000
+
+
+def _workspace() -> Path:
+    return validate_workspace_root()
+
+
+def _relative_text(path: Path) -> str:
+    try:
+        return path.relative_to(_workspace()).as_posix()
+    except ValueError:
+        return path.name
+
 
 def iter_workspace_files(directory: Path):
-    """Iterate through workspace files while skipping protected directories."""
+    """Iterate safe files under a workspace directory without following links."""
 
-    ignored_dirs = {name.casefold() for name in IGNORED_DIRS}
+    workspace = _workspace()
+    directory = directory.resolve()
+
+    blocked_dirs = {name.casefold() for name in BLOCKED_DIRECTORIES}
+    blocked_dirs.update(name.casefold() for name in IGNORED_DIRS)
 
     for current, dirs, files in os.walk(directory, followlinks=False):
         current_path = Path(current)
 
-        dirs[:] = [
-            folder for folder in dirs
-            if folder.casefold() not in ignored_dirs
-            and not is_sensitive_path(Path(folder))
-            and not is_link_or_junction(current_path / folder)
-        ]
+        kept_dirs = []
+        for folder in dirs:
+            candidate = current_path / folder
+            try:
+                relative = candidate.relative_to(workspace)
+            except ValueError:
+                continue
+            if (
+                folder.casefold() in blocked_dirs
+                or is_link_or_junction(candidate)
+                or is_sensitive_path(relative)
+            ):
+                continue
+            kept_dirs.append(folder)
+        dirs[:] = kept_dirs
 
         for filename in files:
-            path = current_path / filename
+            candidate = current_path / filename
+            try:
+                relative = candidate.relative_to(workspace)
+            except ValueError:
+                continue
+            if is_link_or_junction(candidate) or is_sensitive_path(relative):
+                continue
 
             try:
-                path = resolve_workspace_path(
-                    str(path),
-                    must_exist=True
+                resolved = resolve_workspace_path(
+                    candidate.relative_to(workspace).as_posix(),
+                    must_exist=True,
                 )
             except (ValueError, FileNotFoundError):
                 continue
 
-            if path.is_file():
-                yield path
+            if resolved.is_file():
+                yield resolved
 
 
 # -------------------- TOOL 1: LIST FILES --------------------
+
 
 @tool
 def list_files(directory: str = ".", recursive: bool = True, max_results: int = 200):
@@ -63,42 +107,43 @@ def list_files(directory: str = ".", recursive: bool = True, max_results: int = 
         if not folder.is_dir():
             return "Error: Expected a directory."
 
+        if not isinstance(recursive, bool):
+            return "Error: recursive must be a boolean."
+
+        if isinstance(max_results, bool) or not isinstance(max_results, int):
+            return "Error: max_results must be an integer."
+
         max_results = max(1, min(max_results, 500))
 
         if recursive:
             files = iter_workspace_files(folder)
         else:
-            files = (
-                path for path in folder.iterdir()
-                if path.is_file()
-            )
+            direct = []
+            for child in sorted(folder.iterdir()):
+                try:
+                    relative = child.relative_to(_workspace()).as_posix()
+                    resolved = resolve_workspace_path(relative, must_exist=True)
+                except (ValueError, FileNotFoundError, OSError):
+                    continue
+                if resolved.is_file():
+                    direct.append(resolved)
+            files = iter(direct)
 
         results = []
 
         for path in files:
-            try:
-                path = resolve_workspace_path(
-                    str(path),
-                    must_exist=True
-                )
-            except (ValueError, FileNotFoundError):
-                continue
-
-            if path.is_file():
-                results.append(
-                    str(path.relative_to(WORKSPACE_ROOT))
-                )
-
+            results.append(_relative_text(path))
             if len(results) >= max_results:
                 break
 
         return "\n".join(results) if results else "No files found."
 
-    except Exception as e:
-        return f"Error listing files: {str(e)}"
+    except Exception as exc:
+        return f"Error listing files: {exc}"
 
 
 # -------------------- TOOL 2: READ FILE --------------------
+
 
 @tool
 def read_file(file_path: str):
@@ -109,10 +154,7 @@ def read_file(file_path: str):
     """
 
     try:
-        path = resolve_workspace_path(
-            file_path,
-            must_exist=True
-        )
+        path = resolve_workspace_path(file_path, must_exist=True)
 
         if not path.is_file():
             return "Error: Expected a file."
@@ -125,11 +167,12 @@ def read_file(file_path: str):
     except UnicodeDecodeError:
         return "Error: Unsupported file encoding."
 
-    except Exception as e:
-        return f"Error reading file: {str(e)}"
+    except Exception as exc:
+        return f"Error reading file: {exc}"
 
 
 # -------------------- TOOL 3: SEARCH CODE --------------------
+
 
 @tool
 def search_code(query: str, file_pattern: str = "**/*", max_results: int = 30):
@@ -140,24 +183,39 @@ def search_code(query: str, file_pattern: str = "**/*", max_results: int = 30):
     """
 
     try:
-        if not query.strip():
+        if not isinstance(query, str) or not query.strip():
             return "Error: Search query cannot be empty."
+
+        if len(query) > 500:
+            return "Error: Search query is too long."
+
+        if not isinstance(file_pattern, str) or not file_pattern.strip():
+            return "Error: file_pattern cannot be empty."
+
+        if len(file_pattern) > 200:
+            return "Error: file_pattern is too long."
+
+        if ".." in Path(file_pattern).parts or os.path.isabs(file_pattern):
+            return "Error: file_pattern must be a relative glob inside the workspace."
+
+        if isinstance(max_results, bool) or not isinstance(max_results, int):
+            return "Error: max_results must be an integer."
 
         max_results = max(1, min(max_results, 100))
 
+        workspace = _workspace()
         results = []
         query_lower = query.lower()
 
         files_scanned = 0
 
-        for path in iter_workspace_files(WORKSPACE_ROOT):
-
+        for path in iter_workspace_files(workspace):
             files_scanned += 1
 
             if files_scanned > 5000:
                 break
 
-            relative_path = path.relative_to(WORKSPACE_ROOT).as_posix()
+            relative_path = path.relative_to(workspace).as_posix()
 
             matches_pattern = (
                 file_pattern in ("*", "**/*")
@@ -178,9 +236,7 @@ def search_code(query: str, file_pattern: str = "**/*", max_results: int = 30):
                 continue
 
             for line_number, line in enumerate(content.splitlines(), start=1):
-
                 if query_lower in line.lower():
-
                     results.append(
                         f"{relative_path}:{line_number}: {line.strip()[:300]}"
                     )
@@ -188,13 +244,18 @@ def search_code(query: str, file_pattern: str = "**/*", max_results: int = 30):
                     if len(results) >= max_results:
                         return "\n".join(results)
 
-        return "\n".join(results) if results else f"No matches found for '{query}'."
+        return (
+            "\n".join(results)
+            if results
+            else f"No matches found for '{query}'."
+        )
 
-    except Exception as e:
-        return f"Error searching code: {str(e)}"
+    except Exception as exc:
+        return f"Error searching code: {exc}"
 
 
 # -------------------- TOOL 4: WRITE FILE --------------------
+
 
 @tool
 def write_file(file_path: str, content: str):
@@ -208,33 +269,95 @@ def write_file(file_path: str, content: str):
     try:
         validate_content_size(content)
 
+        workspace = _workspace()
+        path = resolve_workspace_path(file_path)
+
+        if path.exists() or path.is_symlink():
+            return "Error: File already exists. Use apply_patch instead."
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+        # Validate again after creating parent directories. This catches a
+        # symlink/junction planted in a newly created component.
         path = resolve_workspace_path(file_path)
 
         if path.exists():
             return "Error: File already exists. Use apply_patch instead."
 
-        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with path.open("x", encoding="utf-8", newline="") as file:
+                file.write(content)
+        except FileExistsError:
+            return "Error: File already exists."
+        except Exception:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
-        # Validate again after creating parent directories.
-        path = resolve_workspace_path(file_path)
+        return f"File successfully created: {path.relative_to(workspace)}"
 
-        # Exclusive creation prevents accidental overwrites.
-        with path.open("x", encoding="utf-8") as file:
-            file.write(content)
-
-        return f"File successfully created: {path.relative_to(WORKSPACE_ROOT)}"
-
-    except (ValueError, FileNotFoundError) as e:
-        return f"Blocked: {e}"
+    except (ValueError, FileNotFoundError) as exc:
+        return f"Blocked: {exc}"
 
     except FileExistsError:
         return "Error: File already exists."
 
-    except Exception as e:
-        return f"Error creating file: {str(e)}"
+    except Exception as exc:
+        return f"Error creating file: {exc}"
 
 
 # -------------------- TOOL 5: APPLY PATCH --------------------
+
+
+def build_unified_diff(
+    relative_path: str,
+    before: str,
+    after: str,
+    context: int = 3,
+) -> str:
+    lines = list(
+        difflib.unified_diff(
+            before.splitlines(keepends=True),
+            after.splitlines(keepends=True),
+            fromfile=f"a/{relative_path}",
+            tofile=f"b/{relative_path}",
+            n=context,
+        )
+    )
+    diff = "".join(lines).rstrip()
+    if len(diff) > MAX_PATCH_RESULT_CHARS:
+        diff = diff[:MAX_PATCH_RESULT_CHARS] + "\n... [diff truncated]"
+    return diff
+
+
+def preview_patch_diff(
+    file_path: str,
+    old_text: str,
+    new_text: str,
+) -> str:
+    """Compute a unified diff for human approval without modifying files."""
+
+    path = resolve_workspace_path(file_path, must_exist=True)
+    if not path.is_file():
+        raise ValueError("Expected a file.")
+
+    before = backup_store.read_exact_text(path)
+    if not isinstance(old_text, str) or not old_text:
+        raise ValueError("old_text cannot be empty.")
+    if not isinstance(new_text, str):
+        raise ValueError("new_text must be a string.")
+
+    count = before.count(old_text)
+    if count != 1:
+        raise ValueError(
+            "Patch preview unavailable: old_text must match exactly once."
+        )
+
+    after = before.replace(old_text, new_text, 1)
+    return build_unified_diff(_relative_text(path), before, after)
+
 
 @tool
 def apply_patch(file_path: str, old_text: str, new_text: str):
@@ -242,14 +365,12 @@ def apply_patch(file_path: str, old_text: str, new_text: str):
     Modifies an existing file using exact text replacement.
 
     old_text must match exactly one occurrence.
-    Use this tool to fix bugs and modify existing code.
+    A backup and unified diff are stored so the change can be rolled back.
     """
 
     try:
-        path = resolve_workspace_path(
-            file_path,
-            must_exist=True
-        )
+        workspace = _workspace()
+        path = resolve_workspace_path(file_path, must_exist=True)
 
         if not path.is_file():
             return "Error: Expected a file."
@@ -260,9 +381,12 @@ def apply_patch(file_path: str, old_text: str, new_text: str):
         if not isinstance(old_text, str) or not old_text:
             return "Error: old_text cannot be empty."
 
+        if not isinstance(new_text, str):
+            return "Error: new_text must be a string."
+
         validate_content_size(new_text)
 
-        content = path.read_text(encoding="utf-8")
+        content = backup_store.read_exact_text(path)
 
         count = content.count(old_text)
 
@@ -270,7 +394,10 @@ def apply_patch(file_path: str, old_text: str, new_text: str):
             return "Patch failed: Original text was not found."
 
         if count > 1:
-            return f"Patch failed: Found {count} matches. Provide more specific text."
+            return (
+                f"Patch failed: Found {count} matches. "
+                "Provide more specific text."
+            )
 
         updated_content = content.replace(old_text, new_text, 1)
 
@@ -279,15 +406,69 @@ def apply_patch(file_path: str, old_text: str, new_text: str):
         if updated_content == content:
             return "Patch skipped: No changes required."
 
-        path.write_text(updated_content, encoding="utf-8")
+        relative = path.relative_to(workspace).as_posix()
 
-        return f"File successfully modified: {path.relative_to(WORKSPACE_ROOT)}"
+        record = backup_store.save_backup(
+            workspace_root=workspace,
+            relative_path=relative,
+            before_bytes=content.encode("utf-8"),
+            after_bytes=updated_content.encode("utf-8"),
+            kind="patch",
+        )
+
+        try:
+            backup_store.atomic_write_bytes(
+                path,
+                updated_content.encode("utf-8"),
+            )
+        except Exception:
+            backup_store.delete_backup(record.backup_id)
+            raise
+
+        diff = build_unified_diff(relative, content, updated_content)
+
+        parts = [
+            f"File successfully modified: {relative}",
+            f"Backup ID: {record.backup_id}",
+        ]
+        if diff:
+            parts.append("--- diff ---")
+            parts.append(diff)
+        return "\n".join(parts)
 
     except FileNotFoundError:
         return f"Error: File does not exist: {file_path}"
 
-    except ValueError as e:
-        return f"Blocked: {e}"
+    except ValueError as exc:
+        return f"Blocked: {exc}"
 
-    except Exception as e:
-        return f"Error applying patch: {str(e)}"
+    except Exception as exc:
+        return f"Error applying patch: {exc}"
+
+
+# -------------------- TOOL 6: ROLLBACK PATCH --------------------
+
+
+@tool
+def rollback_patch(backup_id: str):
+    """
+    Restores a file from a previously created patch backup.
+
+    Refuses to roll back when the file has changed since the patch was applied.
+    Requires human approval.
+    """
+
+    try:
+        workspace = _workspace()
+        path, record = backup_store.rollback_backup(backup_id, workspace)
+        relative = path.relative_to(workspace).as_posix()
+        return (
+            f"File successfully restored: {relative}\n"
+            f"Rolled back backup ID: {record.backup_id}"
+        )
+    except FileNotFoundError as exc:
+        return f"Error: {exc}"
+    except ValueError as exc:
+        return f"Blocked: {exc}"
+    except Exception as exc:
+        return f"Error rolling back patch: {exc}"

@@ -104,9 +104,25 @@ def test_typescript_compile_and_run(isolated_workspace):
         "file_path": "app.ts"
     })
 
-    assert "COMPILE_RESULT: SKIPPED" in result
+    assert "COMPILE_RESULT: PASSED" in result
     assert "RUN_RESULT: PASSED" in result
     assert "hello ts" in result
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node not installed")
+def test_typescript_type_error_fails_compile(isolated_workspace):
+    (isolated_workspace / "bad.ts").write_text(
+        'const count: number = "not a number";\nconsole.log(count);',
+        encoding="utf-8"
+    )
+
+    result = terminal.compile_and_run.invoke({
+        "file_path": "bad.ts"
+    })
+
+    assert "COMPILE_RESULT: FAILED" in result
+    assert "RUN_RESULT: NOT_RUN" in result
+    assert "TS2322" in result or "not assignable" in result
 
 
 @pytest.mark.skipif(shutil.which("gcc") is None, reason="GCC not installed")

@@ -1,82 +1,69 @@
+"""Isolated automated pytest execution tool."""
+
+from __future__ import annotations
 
 import logging
-import subprocess
 
 from langchain.tools import tool
 
 from ..config import WORKSPACE_ROOT
+from ..execution.outputs import format_pytest_output
+from ..execution.service import get_execution_service
+from ..guardrails.command_validator import validate_timeout
 from ..guardrails.path_validator import resolve_workspace_path
-from ..guardrails.command_validator import (
-    build_allowed_command,
-    validate_timeout
-)
+
+
+def _pytest_error(status: str, message: str) -> str:
+    return format_pytest_output(
+        status=status,
+        exit_code=1,
+        output=message,
+    )
 
 
 @tool
 def run_pytest(test_path: str = "tests", timeout_seconds: int = 60):
     """
-    Runs automated pytest tests inside the selected workspace.
+    Runs automated pytest tests inside the isolated execution sandbox.
 
     Use this tool to validate generated or modified code.
-
-    test_path: Path to a test file or test directory.
+    test_path: Path to a test file or test directory inside the workspace.
     timeout_seconds: Maximum test execution time.
     """
 
     try:
-        # Validate timeout
-        if not isinstance(timeout_seconds, int) or isinstance(timeout_seconds, bool):
-            return "PYTEST_RESULT: FAILED - Invalid timeout value."
+        timeout_seconds = validate_timeout(timeout_seconds, maximum=120)
 
-        timeout_seconds = validate_timeout(
-            timeout_seconds,
-            maximum=120
-)
-
-        # Validate path using centralized guardrails
-        target = resolve_workspace_path(
-            test_path,
-            must_exist=True
-        )
+        target = resolve_workspace_path(test_path, must_exist=True)
 
         if not (
             target.is_dir()
             or (target.is_file() and target.suffix.lower() == ".py")
         ):
-            return "PYTEST_RESULT: BLOCKED - Expected a test directory or Python file."
+            return _pytest_error(
+                "BLOCKED", "Expected a test directory or Python file."
+            )
+
+        relative = target.relative_to(WORKSPACE_ROOT).as_posix()
 
         logging.getLogger(__name__).info(
-            "Running pytest on: %s",
-            target
+            "Running isolated pytest on: %s", relative
         )
 
-        result = subprocess.run(
-          build_allowed_command("run_pytest", target),
-            cwd=WORKSPACE_ROOT,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            shell=False
-        )
-
-        output = (result.stdout or "") + (result.stderr or "")
-
-        status = "PASSED" if result.returncode == 0 else "FAILED"
-
-        return (
-            f"PYTEST_RESULT: {status}\n"
-            f"Exit code: {result.returncode}\n"
-            f"Test output:\n{output[-10000:]}"
+        return get_execution_service().run_pytest(
+            WORKSPACE_ROOT,
+            relative,
+            timeout_seconds,
         )
 
     except FileNotFoundError:
-        return f"PYTEST_RESULT: FAILED - Test path not found: {test_path}"
+        return _pytest_error(
+            "FAILED", f"Test path not found: {test_path}"
+        )
 
-    except ValueError as e:
-        return f"PYTEST_RESULT: BLOCKED - {str(e)}"
+    except ValueError as exc:
+        return _pytest_error("BLOCKED", str(exc))
 
-    except subprocess.TimeoutExpired:
-        return "PYTEST_RESULT: FAILED - Tests timed out."
-
-    except Exception as e:
-        return f"PYTEST_RESULT: FAILED - {str(e)}"
+    except Exception as exc:
+        logging.getLogger(__name__).exception("run_pytest failed")
+        return _pytest_error("FAILED", f"{type(exc).__name__}: {exc}")

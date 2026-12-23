@@ -1,0 +1,20 @@
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.idea/
+.vscode/
+generated/
+calculator.py
+# Downloaded Piper voice models
+models/piper/
+archive
+# Local caches and transient backups
+.mypy_cache/
+.ruff_cache/
+.vibetalker/
+*.log

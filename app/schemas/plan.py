@@ -16,6 +16,7 @@ class PlanStep(BaseModel):
         "search_code",
         "write_file",
         "apply_patch",
+        "rollback_patch",
         "check_python_syntax",
         "run_python_file",
         "compile_and_run",
@@ -55,7 +56,8 @@ class TaskPlan(BaseModel):
     )
 
     steps: list[PlanStep] = Field(
-        description="Ordered execution steps. Maximum 8 steps."
+        max_length=8,
+        description="Ordered execution steps. Maximum 8 steps.",
     )
 
     safety_notes: list[str] = Field(

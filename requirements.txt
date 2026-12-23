@@ -1,3 +1,9 @@
+# Pinned Python dependencies for VibeTalker.
+# Voice input/output packages (piper-tts, PyAudio, SpeechRecognition,
+# langdetect) are optional at runtime and are imported lazily.
+# Execution of generated code requires Docker and the executor image; see
+# README.md ("Isolated execution" and "Setup").
+
 annotated-types==0.8.0
 
 anyio==4.16.0

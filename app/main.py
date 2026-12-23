@@ -1,61 +1,54 @@
-import speech_recognition as sr
+"""VibeTalker application entry point."""
 
-from langgraph.checkpoint.mongodb import MongoDBSaver
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+import uuid
+
 from langgraph.types import Command
 
+from .cancellation import CancellationToken, cancellation_scope
+from .config import ConfigurationError, load_runtime_settings
 from .graph import create_chat_graph
-from .config import MONGODB_URI
-
+from .observability.logging import configure_logging, log_context
+from .observability.redaction import redact_sensitive_text
 from .observability.tracing import (
     initialize_langfuse,
     stream_graph_with_tracing,
     flush_langfuse,
+    shutdown_langfuse,
 )
-
+from .session import (
+    MongoSessionStore,
+    SessionBusy,
+    SessionError,
+    SessionLockRegistry,
+)
 from .terminal_ui import VibeTerminal
-
 from .tts import speak_text
+from .voice.recognition import VoiceInputError
+from .voice.recognition import listen_once as _voice_listen_once
 
 
-r = sr.Recognizer()
+logger = logging.getLogger(__name__)
 
-config = {
-    "configurable": {
-        "thread_id": "phase4-tool-policy-clean-01"
-    }
-}
+# Per-thread single-writer guard for direct execute_task callers/tests.
+SESSION_LOCKS = SessionLockRegistry()
 
 
 # ==========================================================
 # VOICE INPUT
 # ==========================================================
 
-def listen_once():
+def listen_once(language: str | None = None):
     """Record one phrase and return the recognized transcript."""
 
     try:
-        with sr.Microphone() as source:
-            r.adjust_for_ambient_noise(source, duration=1)
-            r.pause_threshold = 2
-            audio = r.listen(
-                source,
-                timeout=5,
-                phrase_time_limit=30
-            )
-
-        return r.recognize_google(audio, language="en-IN")
-
-    except sr.WaitTimeoutError:
-        raise RuntimeError("No speech detected.")
-
-    except sr.UnknownValueError:
-        raise RuntimeError("Could not understand what was said.")
-
-    except sr.RequestError as exc:
-        raise RuntimeError(f"Speech recognition error: {exc}")
-
-    except OSError as exc:
-        raise RuntimeError(f"Microphone error: {exc}")
+        return _voice_listen_once(language=language)
+    except VoiceInputError as exc:
+        raise RuntimeError(str(exc)) from exc
 
 
 def handle_voice(ui):
@@ -67,7 +60,9 @@ def handle_voice(ui):
             "Transcript loaded. Edit it if needed and press Enter to send."
         )
     except Exception as exc:
-        ui.show_error(str(exc))
+        ui.show_error(
+            redact_sensitive_text(str(exc))
+        )
     finally:
         ui.stop_status()
 
@@ -184,6 +179,7 @@ def invoke_with_approval(
     langfuse_client,
     langfuse_handler,
     ui,
+    token: CancellationToken | None = None,
 ):
 
     # Initial execution.
@@ -212,7 +208,10 @@ def invoke_with_approval(
                 interrupt_event,
             )
 
-        decision = ui.request_approval(payload)
+        if token is not None and token.is_cancelled():
+            decision = "reject"
+        else:
+            decision = ui.request_approval(payload)
 
         if getattr(ui, "is_quitting", False):
             raise KeyboardInterrupt
@@ -295,6 +294,10 @@ def execute_task(
     langfuse_client,
     langfuse_handler,
     ui,
+    *,
+    locks: SessionLockRegistry | None = None,
+    session_store: MongoSessionStore | None = None,
+    token: CancellationToken | None = None,
 ):
 
     # Reset data from the previous task.
@@ -303,64 +306,125 @@ def execute_task(
     # Display the user's actual request.
     ui.show_request(query)
 
-    # Get the current conversation state.
-    snapshot = graph.get_state(config)
+    thread_id = (
+        (config or {}).get("configurable", {}) or {}
+    ).get("thread_id", "")
 
-    previous_messages = (
-        snapshot.values.get("messages", [])
-        if snapshot and snapshot.values
-        else []
-    )
+    if not thread_id:
+        ui.show_error(
+            "No conversation thread ID was configured; refusing to run."
+        )
+        return
 
-    message_count = len(previous_messages)
+    registry = locks or SESSION_LOCKS
+    correlation_id = uuid.uuid4().hex
+    lock_context = registry.acquire(str(thread_id))
 
     try:
+        with lock_context, log_context(
+            correlation_id=correlation_id,
+            session_id=str(thread_id),
+        ):
+            _execute_task_locked(
+                graph=graph,
+                query=query,
+                config=config,
+                langfuse_client=langfuse_client,
+                langfuse_handler=langfuse_handler,
+                ui=ui,
+                active_token=(
+                    token
+                    or getattr(ui, "cancellation_token", None)
+                    or CancellationToken()
+                ),
+                session_store=session_store,
+                thread_id=str(thread_id),
+            )
+    except SessionBusy as exc:
+        ui.stop_status()
+        ui.show_error(str(exc))
+        return
 
-        result = invoke_with_approval(
-            graph=graph,
-            inputs={
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": query,
-                    }
-                ]
-            },
-            config=config,
-            langfuse_client=langfuse_client,
-            langfuse_handler=langfuse_handler,
-            ui=ui,
-        )
 
-        # Get messages generated during this request.
-        all_messages = result.get("messages", [])
+def _execute_task_locked(
+    *,
+    graph,
+    query,
+    config,
+    langfuse_client,
+    langfuse_handler,
+    ui,
+    active_token: CancellationToken,
+    session_store: MongoSessionStore | None,
+    thread_id: str,
+) -> None:
+    try:
 
-        new_messages = all_messages[message_count:]
+        with cancellation_scope(active_token):
 
-        # Extract the last assistant response.
-        final_response = get_final_assistant_response(
-            new_messages
-        )
+            # Get the current conversation state.
+            snapshot = graph.get_state(config)
 
-        ui.show_summary()
-
-        if final_response:
-
-            ui.show_final_response(final_response)
-
-            speak_text(
-                text=final_response,
-                reference_text=query,
-                on_status=ui.set_status,
+            previous_messages = (
+                snapshot.values.get("messages", [])
+                if snapshot and snapshot.values
+                else []
             )
 
-            ui.stop_status()
+            message_count = len(previous_messages)
 
-        else:
-
-            ui.show_error(
-                "No final assistant response was returned."
+            result = invoke_with_approval(
+                graph=graph,
+                inputs={
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": query,
+                        }
+                    ]
+                },
+                config=config,
+                langfuse_client=langfuse_client,
+                langfuse_handler=langfuse_handler,
+                ui=ui,
+                token=active_token,
             )
+
+            if active_token.is_cancelled():
+                ui.stop_status()
+                ui.show_notice("Task cancelled by user.")
+                return
+
+            # Get messages generated during this request.
+            all_messages = result.get("messages", [])
+
+            new_messages = all_messages[message_count:]
+
+            # Extract the last assistant response.
+            final_response = get_final_assistant_response(
+                new_messages
+            )
+
+            ui.show_summary()
+
+            if final_response:
+
+                ui.show_final_response(final_response)
+
+                speak_text(
+                    text=final_response,
+                    reference_text=query,
+                    on_status=ui.set_status,
+                    token=active_token,
+                )
+
+                ui.stop_status()
+
+            else:
+
+                ui.show_error(
+                    "No final assistant response was returned."
+                )
 
     except KeyboardInterrupt:
 
@@ -369,50 +433,176 @@ def execute_task(
 
     except Exception as exc:
 
+        logger.exception("Task execution failed")
         ui.stop_status()
         ui.show_error(
-            f"{type(exc).__name__}: {exc}"
+            redact_sensitive_text(
+                f"{type(exc).__name__}: {exc}"
+            )
         )
+
+    finally:
+        if session_store is not None:
+            try:
+                session_store.touch_session(thread_id)
+            except Exception:
+                logger.warning(
+                    "Could not update session timestamp.",
+                    exc_info=True,
+                )
 
 
 # ==========================================================
 # MAIN APPLICATION
 # ==========================================================
 
-def main():
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="vibetalker",
+        description="VibeTalker: isolated AI coding assistant.",
+    )
+    parser.add_argument(
+        "--resume",
+        metavar="THREAD_ID",
+        help="Resume an existing conversation thread owned by this user/workspace.",
+    )
+    parser.add_argument(
+        "--continue-latest",
+        action="store_true",
+        help="Resume the most recent session for this user/workspace.",
+    )
+    parser.add_argument(
+        "--list-sessions",
+        action="store_true",
+        help="List recent sessions for this user/workspace and exit.",
+    )
+    parser.add_argument(
+        "--check-config",
+        action="store_true",
+        help="Validate configuration (including required secrets) and exit.",
+    )
+    return parser
 
-    langfuse_client, langfuse_handler = initialize_langfuse()
+
+def main(argv=None):
+
+    configure_logging()
+
+    args = _build_parser().parse_args(argv)
 
     try:
+        settings = load_runtime_settings(require_secrets=True)
+    except ConfigurationError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        return 1
 
-        with MongoDBSaver.from_conn_string(MONGODB_URI) as checkpointer:
+    if args.check_config:
+        print("Configuration OK.")
+        return 0
 
-            graph = create_chat_graph(
-                checkpointer=checkpointer
-            )
+    try:
+        from .guardrails.backup import cleanup_old_backups
 
-            def task_handler(query, ui):
-                execute_task(
-                    graph=graph,
-                    query=query,
-                    config=config,
-                    langfuse_client=langfuse_client,
-                    langfuse_handler=langfuse_handler,
-                    ui=ui,
+        cleanup_old_backups()
+    except Exception:
+        logger.warning("Backup cleanup failed", exc_info=True)
+
+    try:
+        store = MongoSessionStore(settings).connect()
+    except SessionError as exc:
+        message = redact_sensitive_text(str(exc))
+        print(f"MongoDB error: {message}", file=sys.stderr)
+        return 1
+
+    app = None
+    langfuse_client = None
+
+    try:
+        if args.list_sessions:
+            sessions = store.list_sessions()
+            if not sessions:
+                print("No sessions found for this user/workspace.")
+            for info in sessions:
+                print(
+                    f"{info.thread_id}  updated="
+                    f"{info.updated_at.isoformat()}  "
+                    f"workspace={info.project_root}"
                 )
+            return 0
 
-            app = VibeTerminal(
-                task_handler=task_handler,
-                voice_handler=handle_voice,
-                tracing_enabled=langfuse_handler is not None,
+        if args.resume:
+            info = store.resume_session(args.resume)
+        elif args.continue_latest:
+            latest = store.latest_session()
+            if latest is None:
+                print(
+                    "No previous session was found for this user/workspace.",
+                    file=sys.stderr,
+                )
+                return 1
+            info = store.resume_session(latest.thread_id)
+        else:
+            info = store.create_session()
+
+        langfuse_client, langfuse_handler = initialize_langfuse()
+
+        graph = create_chat_graph(
+            checkpointer=store.checkpointer
+        )
+
+        config = {
+            "configurable": {
+                "thread_id": info.thread_id
+            }
+        }
+
+        locks = SessionLockRegistry()
+
+        def task_handler(query, ui):
+            execute_task(
+                graph=graph,
+                query=query,
+                config=config,
+                langfuse_client=langfuse_client,
+                langfuse_handler=langfuse_handler,
+                ui=ui,
+                locks=locks,
+                session_store=store,
             )
 
-            app.run()
+        app = VibeTerminal(
+            task_handler=task_handler,
+            voice_handler=handle_voice,
+            tracing_enabled=langfuse_handler is not None,
+            session_id=info.thread_id,
+        )
 
+        app.run()
+        return 0
+
+    except SessionError as exc:
+        print(
+            "Session error: " + redact_sensitive_text(str(exc)),
+            file=sys.stderr,
+        )
+        return 1
+    except Exception as exc:
+        logger.exception("Application failed")
+        print(
+            "Application error: "
+            + redact_sensitive_text(f"{type(exc).__name__}: {exc}"),
+            file=sys.stderr,
+        )
+        return 1
     finally:
-
-        flush_langfuse(langfuse_client)
+        if app is not None:
+            try:
+                app.cancel_active_work()
+            except Exception:
+                pass
+        shutdown_langfuse(langfuse_client)
+        store.close()
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

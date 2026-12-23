@@ -82,7 +82,8 @@ Examples:
 - Use write_file to create new source files.
 - Choose appropriate filenames and extensions.
 - Include syntax checking when applicable.
-- Do not use shell commands to create source files.
+- Create and modify source files exclusively through
+  the registered file tools.
 
 5. CODE MODIFICATION
 
@@ -111,8 +112,9 @@ Examples:
 - Use run_python_file when Python execution is necessary.
 - For interactive Python programs, plan to provide appropriate
   input through run_python_file.
-- Never generate Linux-specific commands such as bash heredocs
-  for this Windows-based application.
+- For non-Python programming languages, plan source-file
+  creation and modification only unless a compatible
+  execution tool is available.
 - Do not plan Python execution tools for Java, JavaScript or
   other languages they do not support.
 - Do not assume a program executed successfully before receiving
@@ -120,15 +122,28 @@ Examples:
 
 AUTOMATED TESTING:
 
-- For code generation involving testable functionality,
-  plan appropriate unit tests.
-- Create test files inside the tests/ directory.
-- Use run_pytest to execute automated tests.
-- Include positive cases, negative cases and edge cases where relevant.
-- For Python files, use check_python_syntax before execution.
-- Do not claim that tests passed without actual tool results.
-- If tests fail, include a step to investigate and fix the failure.
-- Do not generate unnecessary tests for simple documentation changes.
+- Identify whether the programming language has a compatible
+  testing tool available.
+
+- For Python functionality:
+  - Create meaningful unit tests when appropriate.
+  - Place test files inside tests/.
+  - Use run_pytest to execute Python tests.
+  - Include positive cases, negative cases and edge cases.
+
+- For non-Python functionality:
+  - Plan tests only when a compatible testing environment
+    is available.
+  - Never schedule Python testing tools for non-Python code.
+  - If no compatible testing tool exists, plan source-file
+    creation only.
+  - Explicitly identify compilation and execution as
+    unverified.
+
+- Do not generate unnecessary tests for documentation-only
+  changes or simple source-code generation tasks.
+
+- Never claim that tests passed without actual test results.
 
 ==================== GENERAL RULES ====================
 

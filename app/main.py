@@ -9,9 +9,11 @@ from .config import MONGODB_URI
 
 from .observability.tracing import (
     initialize_langfuse,
-    invoke_graph_with_tracing,
+    stream_graph_with_tracing,
     flush_langfuse,
 )
+
+from .terminal_ui import VibeTerminal
 
 from .tts import speak_text
 
@@ -20,7 +22,7 @@ r = sr.Recognizer()
 
 config = {
     "configurable": {
-        "thread_id": "phase3-approval-test-final"
+        "thread_id": "phase4-tool-policy-clean-01"
     }
 }
 
@@ -192,25 +194,136 @@ def get_user_query():
 # HUMAN APPROVAL
 # ==========================================================
 
+
+
+def run_graph_with_activity(
+    graph,
+    payload,
+    config,
+    langfuse_client,
+    langfuse_handler,
+    ui,
+    run_name,
+):
+    """
+    Stream LangGraph events and render live terminal activity.
+    Preserve state and interrupt information for approval handling.
+    """
+
+    latest_state = {}
+    interrupts = None
+
+    try:
+
+        for part in stream_graph_with_tracing(
+            graph=graph,
+            payload=payload,
+            config=config,
+            client=langfuse_client,
+            handler=langfuse_handler,
+            run_name=run_name,
+        ):
+
+            ui.handle_stream_part(part)
+
+            event_type = part.get("type")
+            data = part.get("data", {})
+
+            if event_type == "values":
+
+                if isinstance(data, dict):
+                    latest_state = dict(data)
+
+                # LangGraph v2 exposes interrupt metadata here.
+                chunk_interrupts = part.get("interrupts")
+
+                if chunk_interrupts:
+                    interrupts = chunk_interrupts
+
+            elif event_type == "updates":
+
+                if isinstance(data, dict):
+
+                    for node_update in data.values():
+
+                        if isinstance(node_update, dict):
+
+                            node_interrupts = node_update.get(
+                                "__interrupt__"
+                            )
+
+                            if node_interrupts:
+                                interrupts = node_interrupts
+
+            elif event_type == "tasks":
+
+                if isinstance(data, dict):
+
+                    task_interrupts = data.get("interrupts")
+
+                    if task_interrupts:
+                        interrupts = task_interrupts
+
+    finally:
+        # Never leave a spinner running after completion or interruption.
+        ui.stop_status()
+
+    # Recover checkpointed state after execution.
+    snapshot = graph.get_state(config)
+
+    if snapshot and snapshot.values:
+
+        if not latest_state:
+            latest_state = dict(snapshot.values)
+
+        # Check persisted task interrupts as a fallback.
+        if not interrupts:
+
+            for task in snapshot.tasks:
+
+                task_interrupts = getattr(
+                    task,
+                    "interrupts",
+                    (),
+                )
+
+                if task_interrupts:
+                    interrupts = task_interrupts
+                    break
+
+    if interrupts:
+        latest_state["__interrupt__"] = interrupts
+
+    return latest_state
+
+
+
+
+
 def invoke_with_approval(
     graph,
     inputs,
     config,
     langfuse_client=None,
     langfuse_handler=None,
+    ui=None,
 ):
 
-    # Initial graph invocation with Langfuse tracing.
-    result = invoke_graph_with_tracing(
+    if ui is None:
+        ui = VibeTerminal()
+
+    # Initial execution.
+    result = run_graph_with_activity(
         graph=graph,
         payload=inputs,
         config=config,
-        client=langfuse_client,
-        handler=langfuse_handler,
+        langfuse_client=langfuse_client,
+        langfuse_handler=langfuse_handler,
+        ui=ui,
         run_name="vibetalker-task",
     )
 
-    # Handle approval requests until graph execution finishes.
+    # Handle approval interrupts.
     while result.get("__interrupt__"):
 
         interrupts = result["__interrupt__"]
@@ -220,25 +333,12 @@ def invoke_with_approval(
             payload = getattr(
                 interrupt_event,
                 "value",
-                interrupt_event
+                interrupt_event,
             )
 
-            print("\n" + "=" * 55)
-            print("VIBETALKER - HUMAN APPROVAL REQUIRED")
-            print("=" * 55)
+            ui.show_approval(payload)
 
-            print(
-                json.dumps(
-                    payload,
-                    indent=2,
-                    ensure_ascii=False,
-                    default=str
-                )
-            )
-
-        choice = input(
-            "\nApprove all these operations? (y/N): "
-        ).strip().lower()
+        choice = ui.ask_approval()
 
         decision = (
             "approve"
@@ -246,21 +346,25 @@ def invoke_with_approval(
             else "reject"
         )
 
-        print(f"\nDecision: {decision.upper()}")
+        ui.console.print(
+            f"\n[bold]Decision:[/] {decision.upper()}"
+        )
 
-        # Resume using the same MongoDB thread.
-        result = invoke_graph_with_tracing(
+        # Resume the same MongoDB checkpoint/thread.
+        result = run_graph_with_activity(
             graph=graph,
             payload=Command(
                 resume={"decision": decision}
             ),
             config=config,
-            client=langfuse_client,
-            handler=langfuse_handler,
+            langfuse_client=langfuse_client,
+            langfuse_handler=langfuse_handler,
+            ui=ui,
             run_name="vibetalker-approval-resume",
         )
 
     return result
+
 
 
 # ==========================================================
@@ -318,9 +422,15 @@ def get_final_assistant_response(messages):
 # MAIN APPLICATION LOOP
 # ==========================================================
 
+
 def main():
 
     langfuse_client = None
+    langfuse_handler = None
+
+    ui = VibeTerminal()
+
+    ui.banner()
 
     langfuse_client, langfuse_handler = initialize_langfuse()
 
@@ -333,32 +443,32 @@ def main():
             )
 
             if langfuse_handler:
-
-                print(
-                    "\n[Observability] Langfuse tracing enabled."
+                ui.console.print(
+                    "[green]✓ Langfuse tracing enabled[/green]"
                 )
-
             else:
-
-                print(
-                    "\n[Observability] Langfuse tracing disabled."
+                ui.console.print(
+                    "[yellow]Langfuse tracing disabled[/yellow]"
                 )
 
-            # Keep accepting queries until the user exits.
             while True:
 
                 query = get_user_query()
 
                 if query is None:
 
-                    print("\nVibeTalker shutting down. Goodbye!")
+                    ui.console.print(
+                        "\n[bold cyan]VibeTalker shutting down. Goodbye![/bold cyan]"
+                    )
                     break
 
-                print("\n" + "=" * 55)
-                print("[VibeTalker] Processing your request...")
-                print("=" * 55)
+                # Reset data from the previous task.
+                ui.reset_task()
 
-                # Get existing conversation length before this task.
+                # Display the user's actual request.
+                ui.show_request(query)
+
+                # Get the current conversation state.
                 snapshot = graph.get_state(config)
 
                 previous_messages = (
@@ -369,61 +479,83 @@ def main():
 
                 message_count = len(previous_messages)
 
-                # Run the existing graph and approval flow.
-                result = invoke_with_approval(
-                    graph=graph,
-                    inputs={
-                        "messages": [
-                            {
-                                "role": "user",
-                                "content": query
-                            }
-                        ]
-                    },
-                    config=config,
-                    langfuse_client=langfuse_client,
-                    langfuse_handler=langfuse_handler,
-                )
+                try:
 
-                # Get only messages generated by this request.
-                all_messages = result.get("messages", [])
-
-                new_messages = all_messages[message_count:]
-
-                print("\n" + "=" * 55)
-                print("VIBETALKER - TASK RESULT")
-                print("=" * 55)
-
-                for message in new_messages:
-                    message.pretty_print()
-
-                # Extract the actual final assistant response.
-                final_response = get_final_assistant_response(
-                    new_messages
-                )
-
-                if final_response:
-
-                    print("\n[VibeTalker] Speaking final response...\n")
-
-                    # Convert the final response to speech.
-                    speak_text(
-                        text=final_response,
-                        reference_text=query,
+                    result = invoke_with_approval(
+                        graph=graph,
+                        inputs={
+                            "messages": [
+                                {
+                                    "role": "user",
+                                    "content": query,
+                                }
+                            ]
+                        },
+                        config=config,
+                        langfuse_client=langfuse_client,
+                        langfuse_handler=langfuse_handler,
+                        ui=ui,
                     )
 
-                else:
+                    # Get messages generated during this request.
+                    all_messages = result.get("messages", [])
 
-                    print(
-                        "\n[VibeTalker] No final assistant response "
-                        "was available for speech."
+                    new_messages = all_messages[message_count:]
+
+                    # Extract the last assistant response.
+                    final_response = get_final_assistant_response(
+                        new_messages
                     )
 
-                print("\n[ VibeTalker ] Ready for the next request.")
+                    # Display task summary and final response.
+                    ui.show_summary()
+
+                    if final_response:
+
+                        ui.show_final_response(final_response)
+
+                        ui.console.print(
+                            "\n[dim]Speaking final response...[/dim]"
+                        )
+
+                        speak_text(
+                            text=final_response,
+                            reference_text=query,
+                        )
+
+                    else:
+
+                        ui.show_error(
+                            "No final assistant response was returned."
+                        )
+
+                except KeyboardInterrupt:
+
+                    ui.stop_status()
+
+                    ui.console.print(
+                        "\n[yellow]Task interrupted by user.[/yellow]"
+                    )
+
+                    continue
+
+                except Exception as exc:
+
+                    ui.show_error(
+                        f"{type(exc).__name__}: {exc}"
+                    )
+
+                    continue
+
+                ui.console.print(
+                    "\n[bold green]✓ Ready for the next request.[/bold green]"
+                )
 
     finally:
 
+        ui.stop_status()
         flush_langfuse(langfuse_client)
+
 
 
 if __name__ == "__main__":

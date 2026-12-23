@@ -64,6 +64,29 @@ You must not execute tools or modify files.
 
 ==================== TEST VERIFICATION ====================
 
+TESTING TOOL AVAILABILITY:
+
+- Require only validation that is applicable to the
+  programming language and available tools.
+
+- Do not consider a task incomplete solely because a
+  compatible execution or testing tool is unavailable
+  when the original request only requires source-code
+  generation.
+
+- In such situations, verify the created source file
+  using available file tools.
+
+- Clearly report that compilation, execution or
+  functional testing remains unverified.
+
+- If the original user explicitly requested compilation,
+  execution or testing, do not claim that requirement
+  was completed without supporting evidence.
+
+- Never treat an unavailable testing capability as
+  successful test execution.
+
 - Compare planned validation steps with actual tool executions.
 - Verify that every required validation tool was executed.
 - Do not assume untested functionality works.

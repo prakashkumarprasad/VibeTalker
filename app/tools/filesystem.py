@@ -17,39 +17,6 @@ from ..config import (
     MAX_FILE_SIZE
 )   
 
-
-# -------------------- HELPER FUNCTIONS --------------------
-
-# def resolve_workspace_path(file_path: str):
-#     """Resolve a path and prevent access outside the workspace."""
-
-#     path = Path(file_path).expanduser()
-
-#     if not path.is_absolute():
-#         path = WORKSPACE_ROOT / path
-
-#     path = path.resolve()
-
-#     try:
-#         path.relative_to(WORKSPACE_ROOT)
-#     except ValueError:
-#         raise ValueError("Access denied: path is outside the workspace.")
-
-#     return path
-
-
-# def is_sensitive_file(path: Path):
-#     """Identify potentially sensitive files."""
-
-#     name = path.name.lower()
-
-#     return (
-#         name in SENSITIVE_FILES
-#         or name.startswith(".env.")
-#         or path.suffix.lower() in {".pem", ".key", ".p12", ".pfx"}
-#     )
-
-
 def iter_workspace_files(directory: Path):
     """Iterate through workspace files while skipping protected directories."""
 

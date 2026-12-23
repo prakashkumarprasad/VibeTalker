@@ -74,7 +74,6 @@ def redact_sensitive_text(value: str) -> str:
 
     return value
 
-
 def mask_otel_spans(
     *,
     params: MaskOtelSpansParams,
@@ -251,3 +250,91 @@ def flush_langfuse(client):
             logger.exception(
                 "Langfuse flush failed."
             )
+
+def stream_graph_with_tracing(
+    graph,
+    payload,
+    config,
+    client=None,
+    handler=None,
+    run_name="vibetalker-task",
+):
+    """
+    Stream LangGraph execution events while retaining
+    Langfuse callbacks and session metadata.
+    """
+
+    traced_config = dict(config or {})
+
+    callbacks = traced_config.get("callbacks", [])
+
+    if callbacks is None:
+        callbacks = []
+    elif not isinstance(callbacks, (list, tuple)):
+        callbacks = [callbacks]
+
+    if handler is not None:
+        callbacks = [*callbacks, handler]
+
+    traced_config["callbacks"] = callbacks
+    traced_config["run_name"] = run_name
+
+    try:
+
+        if handler is None:
+
+            yield from graph.stream(
+                payload,
+                config=traced_config,
+                stream_mode=[
+                    "tasks",
+                    "updates",
+                    "values",
+                ],
+                version="v2",
+            )
+
+        else:
+
+            thread_id = (
+                config.get("configurable", {})
+                .get("thread_id", "default-session")
+            )
+
+            with propagate_attributes(
+                trace_name="VibeTalker",
+                session_id=str(thread_id),
+                tags=[
+                    "vibetalker",
+                    "langgraph",
+                    "groq",
+                ],
+                metadata={
+                    "application": "VibeTalker",
+                    "environment": os.getenv(
+                        "LANGFUSE_TRACING_ENVIRONMENT",
+                        "development",
+                    ),
+                },
+            ):
+
+                yield from graph.stream(
+                    payload,
+                    config=traced_config,
+                    stream_mode=[
+                        "tasks",
+                        "updates",
+                        "values",
+                    ],
+                    version="v2",
+                )
+
+    finally:
+
+        if client is not None:
+            try:
+                client.flush()
+            except Exception:
+                logger.exception(
+                    "Langfuse flush failed during streaming."
+                )
